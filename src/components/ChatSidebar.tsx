@@ -5,6 +5,7 @@ interface Props {
   isOpen: boolean;
   threads: ChatThreadSummary[];
   activeThreadId: string;
+  onClose: () => void;
   onNewChat: () => void;
   onSelectThread: (threadId: string) => void;
   onRenameThread: (threadId: string, title: string) => void;
@@ -31,6 +32,7 @@ export function ChatSidebar({
   isOpen,
   threads,
   activeThreadId,
+  onClose,
   onNewChat,
   onSelectThread,
   onRenameThread,
@@ -55,83 +57,102 @@ export function ChatSidebar({
   }
 
   return (
-    <aside className="chat-sidebar" aria-label="Saved conversations">
-      <div className="sidebar-top">
-        <button type="button" className="btn-new-chat" onClick={onNewChat}>
-          <span>+</span> New Chat
-        </button>
-      </div>
+    <div className="drawer-backdrop" onClick={onClose}>
+      <aside
+        className="history-drawer"
+        aria-label="Saved conversations"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="history-header">
+          <strong>Saved Chats</strong>
+          <button type="button" className="icon-btn" onClick={onClose} title="Close">
+            ✕
+          </button>
+        </div>
 
-      <div className="sidebar-section-label">Past Conversations</div>
+        <div className="history-top-action">
+          <button
+            type="button"
+            className="btn-dark btn-full"
+            onClick={() => {
+              onNewChat();
+              onClose();
+            }}
+          >
+            + New Chat
+          </button>
+        </div>
 
-      <div className="thread-list">
-        {threads.length === 0 ? (
-          <div className="sidebar-empty">
-            Your conversations are saved privately on this computer and appear here automatically.
-          </div>
-        ) : (
-          threads.map((t) => {
-            const isActive = t.id === activeThreadId;
-            const isEditing = editingId === t.id;
+        <div className="thread-list">
+          {threads.length === 0 ? (
+            <div className="history-empty">
+              Your conversations are stored privately on this computer and appear here once you
+              start chatting.
+            </div>
+          ) : (
+            threads.map((t) => {
+              const isActive = t.id === activeThreadId;
+              const isEditing = editingId === t.id;
 
-            return (
-              <div
-                key={t.id}
-                className={`thread-item ${isActive ? "active" : ""}`}
-                onClick={() => {
-                  if (!isEditing) onSelectThread(t.id);
-                }}
-              >
-                {isEditing ? (
-                  <input
-                    className="thread-rename-input"
-                    value={draftTitle}
-                    autoFocus
-                    onClick={(e) => e.stopPropagation()}
-                    onChange={(e) => setDraftTitle(e.target.value)}
-                    onBlur={() => commitRename(t.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") commitRename(t.id);
-                      if (e.key === "Escape") setEditingId(null);
-                    }}
-                  />
-                ) : (
-                  <>
-                    <div className="thread-main">
-                      <div className="thread-title" title={t.title}>
-                        {t.title}
-                      </div>
-                      <div className="thread-meta">{formatRelativeTime(t.updatedAt)}</div>
-                    </div>
-
-                    <div
-                      className="thread-actions"
+              return (
+                <div
+                  key={t.id}
+                  className={`thread-item ${isActive ? "active" : ""}`}
+                  onClick={() => {
+                    if (!isEditing) {
+                      onSelectThread(t.id);
+                      onClose();
+                    }
+                  }}
+                >
+                  {isEditing ? (
+                    <input
+                      className="thread-rename-input"
+                      value={draftTitle}
+                      autoFocus
                       onClick={(e) => e.stopPropagation()}
-                    >
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="Rename chat"
-                        onClick={() => beginRename(t)}
-                      >
-                        ✎
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn icon-btn-danger"
-                        title="Delete chat"
-                        onClick={() => onDeleteThread(t.id)}
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </>
-                )}
-              </div>
-            );
-          })
-        )}
-      </div>
-    </aside>
+                      onChange={(e) => setDraftTitle(e.target.value)}
+                      onBlur={() => commitRename(t.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") commitRename(t.id);
+                        if (e.key === "Escape") setEditingId(null);
+                      }}
+                    />
+                  ) : (
+                    <>
+                      <div className="thread-main">
+                        <div className="thread-title" title={t.title}>
+                          {t.title}
+                        </div>
+                        <div className="thread-meta">{formatRelativeTime(t.updatedAt)}</div>
+                      </div>
+
+                      <div className="thread-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title="Rename"
+                          onClick={() => beginRename(t)}
+                        >
+                          ✎
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn icon-btn-danger"
+                          title="Delete"
+                          onClick={() => onDeleteThread(t.id)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      </aside>
+    </div>
   );
 }
