@@ -34,6 +34,9 @@ export default function App() {
       messages={ai.messages}
       isStreaming={ai.isStreaming}
       error={ai.error}
+      tasks={ai.tasks}
+      notes={ai.notes}
+      timers={ai.timers}
       onSend={ai.sendMessage}
       onStop={ai.stopGeneration}
       onNewChat={ai.startNewChat}
@@ -43,6 +46,13 @@ export default function App() {
       onReconnect={ai.reconnectAssistant}
       onToggleOnlineTools={ai.toggleOnlineTools}
       onDismissError={ai.dismissError}
+      onAddTask={ai.addTaskManual}
+      onToggleTask={ai.toggleTaskManual}
+      onDeleteTask={ai.deleteTaskManual}
+      onClearCompletedTasks={ai.clearCompletedTasks}
+      onAddNote={ai.addNoteManual}
+      onDeleteNote={ai.deleteNoteManual}
+      onDismissTimer={ai.dismissTimer}
     />
   );
 }
