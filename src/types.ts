@@ -1,5 +1,20 @@
 export type ServerStatus = "stopped" | "starting" | "ready" | "sleeping" | "error";
 
+export type AssistantModeId = "everyday" | "quick" | "detailed" | "writing";
+
+export interface LanguageOption {
+  code: string;
+  flag: string;
+  name: string;
+}
+
+export interface AttachedFile {
+  id: string;
+  name: string;
+  content: string;
+  sizeLabel: string;
+}
+
 export interface AppBootstrap {
   model_ready: boolean;
   total_bytes: number;
@@ -50,6 +65,7 @@ export interface UiChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  attachments?: string[];
   toolSteps?: ToolStep[];
 }
 
@@ -67,25 +83,6 @@ export interface ChatThreadSummary {
   preview: string;
   updatedAt: number;
   messageCount: number;
-}
-
-export interface TodoItem {
-  id: number;
-  task: string;
-  category: string;
-  completed: boolean;
-  created_at: string;
-}
-
-export interface SavedNote {
-  id: number;
-  content: string;
-  saved_at: string;
-}
-
-export interface ListsAndNotesSnapshot {
-  tasks: TodoItem[];
-  notes: SavedNote[];
 }
 
 export interface TimerUpdatePayload {
