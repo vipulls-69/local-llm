@@ -1,7 +1,9 @@
+mod tools;
+
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -14,21 +16,29 @@ use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
 
-/// Optional remote manifest URL for over-the-air model updates.
-/// Leave as `None` to use the embedded manifest directly, or point to your CDN/GitHub Release JSON.
 const REMOTE_MANIFEST_URL: Option<&str> = None;
 const PREFERRED_PORT: u16 = 38080;
 const IDLE_UNLOAD_SECS: u64 = 180;
 const CHUNK_TIMEOUT_SECS: u64 = 30;
+const MAX_TOOL_ROUNDS: usize = 4;
 
-/// Embedded fallback manifest using official ggml-org Gemma 4 E2B Q4_0 GGUF.
+const ASSISTANT_SYSTEM_PROMPT: &str = "\
+You are a warm, clear, everyday personal assistant running privately on the user's computer. \
+Keep answers friendly, practical, and free of technical AI jargon. \
+Use your available tools whenever helpful: \
+- Call get_current_datetime for any question involving today's date, current time, day of the week, or upcoming dates. \
+- Call calculate_math for arithmetic, percentages, tips, budgets, or exponents instead of guessing mental math. \
+- Call manage_notes when the user asks you to remember something, save a reminder, or check their saved notes. \
+- Call get_weather or search_reference when available for live weather or factual lookups. \
+Once a tool returns information, answer naturally in plain language without mentioning internal tool names or JSON.";
+
 const DEFAULT_MANIFEST_JSON: &str = r#"{
   "version": "2026.12",
   "profiles": {
     "default": {
       "model_id": "gemma-4-e2b-it-q4_0",
-      "display_name": "Gemma 4 E2B Instruct (Q4_0)",
-      "context_cap": 4096,
+      "display_name": "Personal Assistant",
+      "context_cap": 8192,
       "files": [
         {
           "name": "gemma-4-E2B-it-Q4_0.gguf",
@@ -65,18 +75,14 @@ struct Manifest {
 #[derive(Serialize, Clone)]
 pub struct AppBootstrap {
     pub model_ready: bool,
-    pub model_id: String,
-    pub display_name: String,
     pub total_bytes: u64,
     pub downloaded_bytes: u64,
     pub server_status: String,
-    pub port: Option<u16>,
     pub last_error: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
 pub struct DownloadProgressPayload {
-    pub file: String,
     pub downloaded: u64,
     pub total: u64,
     pub speed_bps: u64,
@@ -87,7 +93,6 @@ pub struct DownloadProgressPayload {
 #[derive(Serialize, Clone)]
 pub struct SidecarStatusPayload {
     pub status: String, // "stopped" | "starting" | "ready" | "sleeping" | "error"
-    pub port: Option<u16>,
     pub message: Option<String>,
 }
 
@@ -103,6 +108,103 @@ pub struct ChatStreamPayload {
     pub delta: String,
     pub done: bool,
     pub error: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ToolActivityPayload {
+    pub request_id: String,
+    pub step_id: String,
+    pub label: String,
+    pub status: String, // "running" | "done"
+}
+
+#[derive(Default)]
+struct ToolCallAccum {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Filters out Gemma 4 internal thought/tool control blocks so raw tokens do not leak into chat bubbles.
+#[derive(Default)]
+struct ContentSanitizer {
+    buf: String,
+}
+
+impl ContentSanitizer {
+    fn push(&mut self, chunk: &str) -> String {
+        self.buf.push_str(chunk);
+        let mut out = String::new();
+
+        loop {
+            if self.buf.is_empty() {
+                break;
+            }
+            if self.buf.contains("<|\"|>") {
+                self.buf = self.buf.replace("<|\"|>", "");
+                if self.buf.is_empty() {
+                    break;
+                }
+            }
+
+            if let Some(idx) = self.buf.find("<|channel>") {
+                out.push_str(&self.buf[..idx]);
+                self.buf.drain(..idx);
+                if let Some(end_idx) = self.buf.find("<channel|>") {
+                    self.buf.drain(..end_idx + "<channel|>".len());
+                    continue;
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(idx) = self.buf.find("<|tool_call>") {
+                out.push_str(&self.buf[..idx]);
+                self.buf.drain(..idx);
+                if let Some(end_idx) = self.buf.find("<tool_call|>") {
+                    self.buf.drain(..end_idx + "<tool_call|>".len());
+                    continue;
+                } else {
+                    break;
+                }
+            }
+
+            // Hold back a short trailing prefix if it might be the start of a Gemma control tag
+            let hold_from = self.buf.rfind('<').and_then(|pos| {
+                let tail = &self.buf[pos..];
+                if tail.len() <= 12
+                    && ("<|channel>".starts_with(tail)
+                        || "<|tool_call>".starts_with(tail)
+                        || "<|\"|>".starts_with(tail))
+                {
+                    Some(pos)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(pos) = hold_from {
+                out.push_str(&self.buf[..pos]);
+                self.buf.drain(..pos);
+                break;
+            } else {
+                out.push_str(&self.buf);
+                self.buf.clear();
+                break;
+            }
+        }
+        out
+    }
+
+    fn flush(&mut self) -> String {
+        if self.buf.starts_with("<|channel>") || self.buf.starts_with("<|tool_call>") {
+            self.buf.clear();
+            return String::new();
+        }
+        let cleaned = self.buf.replace("<|\"|>", "");
+        self.buf.clear();
+        cleaned
+    }
 }
 
 pub struct ProcessSlot {
@@ -167,7 +269,7 @@ fn models_base_dir(app: &AppHandle) -> Result<PathBuf, String> {
     let base = app
         .path()
         .app_local_data_dir()
-        .map_err(|e| format!("Could not resolve app data directory: {e}"))?;
+        .map_err(|e| format!("Could not resolve app storage folder: {e}"))?;
     Ok(base.join("models"))
 }
 
@@ -178,7 +280,7 @@ fn select_profile_from_manifest(manifest: &Manifest) -> Result<ModelProfile, Str
         .get(key)
         .or_else(|| manifest.profiles.get("default"))
         .cloned()
-        .ok_or_else(|| format!("No model profile configured for {key}"))
+        .ok_or_else(|| format!("No assistant profile configured for {key}"))
 }
 
 async fn resolve_profile(app: &AppHandle, http: &reqwest::Client) -> Result<ModelProfile, String> {
@@ -187,12 +289,7 @@ async fn resolve_profile(app: &AppHandle, http: &reqwest::Client) -> Result<Mode
     let cached_manifest_path = base_dir.join("cached_manifest.json");
 
     if let Some(url) = REMOTE_MANIFEST_URL {
-        if let Ok(resp) = http
-            .get(url)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-        {
+        if let Ok(resp) = http.get(url).timeout(Duration::from_secs(5)).send().await {
             if let Ok(ok_resp) = resp.error_for_status() {
                 if let Ok(text) = ok_resp.text().await {
                     if let Ok(manifest) = serde_json::from_str::<Manifest>(&text) {
@@ -211,31 +308,30 @@ async fn resolve_profile(app: &AppHandle, http: &reqwest::Client) -> Result<Mode
     }
 
     let fallback: Manifest = serde_json::from_str(DEFAULT_MANIFEST_JSON)
-        .map_err(|e| format!("Invalid embedded manifest JSON: {e}"))?;
+        .map_err(|e| format!("Invalid configuration JSON: {e}"))?;
     select_profile_from_manifest(&fallback)
 }
 
-/// Streams file in 64 KB chunks so hashing multi-GB weights uses minimal RAM.
 async fn sha256_file_streaming(
     path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
     let mut file = fs::File::open(path)
         .await
-        .map_err(|e| format!("Unable to open {} for verification: {e}", path.display()))?;
+        .map_err(|e| format!("Unable to open downloaded file for verification: {e}"))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
 
     loop {
         if let Some(flag) = cancel {
             if flag.load(Ordering::SeqCst) {
-                return Err("Verification cancelled by user.".into());
+                return Err("Setup paused.".into());
             }
         }
         let n = file
             .read(&mut buf)
             .await
-            .map_err(|e| format!("Disk read error while verifying {}: {e}", path.display()))?;
+            .map_err(|e| format!("Disk read error during file check: {e}"))?;
         if n == 0 {
             break;
         }
@@ -244,8 +340,6 @@ async fn sha256_file_streaming(
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-/// Fast startup check: uses a `.sha256.ok` marker matching file byte size so subsequent launches
-/// do not re-read 2.8 GB from disk on every cold boot unless the file size changed.
 async fn is_file_verified(dir: &Path, mf: &ModelFile) -> bool {
     let file_path = dir.join(&mf.name);
     let stamp_path = dir.join(format!("{}.verified", mf.name));
@@ -294,7 +388,7 @@ fn pick_available_port(preferred: u16) -> Result<u16, String> {
         return Ok(preferred);
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))
-        .map_err(|e| format!("Failed to bind a local TCP port on 127.0.0.1: {e}"))?;
+        .map_err(|e| format!("Failed to allocate a local background port: {e}"))?;
     let port = listener
         .local_addr()
         .map_err(|e| format!("Failed to inspect local socket address: {e}"))?
@@ -303,12 +397,11 @@ fn pick_available_port(preferred: u16) -> Result<u16, String> {
     Ok(port)
 }
 
-fn emit_sidecar_status(app: &AppHandle, status: &str, port: Option<u16>, message: Option<String>) {
+fn emit_sidecar_status(app: &AppHandle, status: &str, message: Option<String>) {
     let _ = app.emit(
         "sidecar-status",
         SidecarStatusPayload {
             status: status.to_string(),
-            port,
             message,
         },
     );
@@ -319,18 +412,16 @@ async fn start_sidecar_and_wait(
     state: &AppState,
     profile: &ModelProfile,
 ) -> Result<u16, String> {
-    // Serialize concurrent startup attempts from `setup` and UI invocations
     let _guard = state.start_lock.lock().await;
 
     {
-        let mut slot = state.process.lock().map_err(|_| "State mutex poisoned")?;
+        let mut slot = state.process.lock().map_err(|_| "Internal state lock error")?;
         slot.last_active = Instant::now();
         if slot.child.is_some() && slot.ready {
             if let Some(p) = slot.port {
                 return Ok(p);
             }
         }
-        // Clean up any half-dead handle before spawning fresh
         if let Some(stale) = slot.child.take() {
             let _ = stale.kill();
         }
@@ -341,24 +432,23 @@ async fn start_sidecar_and_wait(
 
     let dir = models_base_dir(app)?.join(&profile.model_id);
     if !is_profile_ready(app, profile).await? {
-        return Err("Model files are missing or unverified. Please download the model first.".into());
+        return Err("Assistant setup is incomplete. Please finish downloading first.".into());
     }
 
     let weight_path = primary_weight_path(&dir, profile);
     let port = pick_available_port(PREFERRED_PORT)?;
-    emit_sidecar_status(app, "starting", Some(port), None);
+    emit_sidecar_status(app, "starting", None);
 
     let model_arg = weight_path.to_string_lossy().to_string();
     let ctx_arg = profile.context_cap.to_string();
     let port_arg = port.to_string();
 
-    // Tauri v2: Rust `sidecar()` takes ONLY the binary filename, without `binaries/`
     let sidecar_cmd = app
         .shell()
         .sidecar("llama-server")
         .map_err(|e| {
             format!(
-                "Sidecar binary 'llama-server' not found ({e}). Ensure src-tauri/binaries/ contains the target-triple binary."
+                "Assistant engine binary missing ({e}). Check that llama-server is placed in src-tauri/binaries/."
             )
         })?
         .args([
@@ -377,17 +467,16 @@ async fn start_sidecar_and_wait(
 
     let (mut rx, child) = sidecar_cmd
         .spawn()
-        .map_err(|e| format!("Failed to spawn local LLM server: {e}"))?;
+        .map_err(|e| format!("Could not start local assistant engine: {e}"))?;
 
     {
-        let mut slot = state.process.lock().map_err(|_| "State mutex poisoned")?;
+        let mut slot = state.process.lock().map_err(|_| "Internal state lock error")?;
         slot.child = Some(child);
         slot.port = Some(port);
         slot.ready = false;
         slot.last_active = Instant::now();
     }
 
-    // Drain stdout/stderr into a small ring buffer and watch for unexpected termination
     let proc_for_rx = state.process.clone();
     let shutting_down_for_rx = state.shutting_down.clone();
     let app_for_rx = app.clone();
@@ -414,7 +503,7 @@ async fn start_sidecar_and_wait(
                             let tail: Vec<String> =
                                 slot.recent_logs.iter().rev().take(5).cloned().collect();
                             let detail = if tail.is_empty() {
-                                format!("Process exited early (code {:?})", payload.code)
+                                format!("Engine exited early (code {:?})", payload.code)
                             } else {
                                 tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
                             };
@@ -426,7 +515,7 @@ async fn start_sidecar_and_wait(
                     };
 
                     if !shutting_down_for_rx.load(Ordering::SeqCst) && was_ready {
-                        emit_sidecar_status(&app_for_rx, "sleeping", None, None);
+                        emit_sidecar_status(&app_for_rx, "sleeping", None);
                     }
                     break;
                 }
@@ -435,18 +524,17 @@ async fn start_sidecar_and_wait(
         }
     });
 
-    // Poll GET /health until HTTP 200 (llama-server returns 503 while loading weights)
     let health_url = format!("http://127.0.0.1:{port}/health");
     for _ in 0..180 {
         {
-            let slot = state.process.lock().map_err(|_| "State mutex poisoned")?;
+            let slot = state.process.lock().map_err(|_| "Internal state lock error")?;
             if slot.child.is_none() {
                 let err_msg = slot
                     .last_error
                     .clone()
-                    .unwrap_or_else(|| "llama-server exited before becoming healthy.".into());
-                emit_sidecar_status(app, "error", None, Some(err_msg.clone()));
-                return Err(format!("Local server failed to start: {err_msg}"));
+                    .unwrap_or_else(|| "Assistant engine stopped unexpectedly during startup.".into());
+                emit_sidecar_status(app, "error", Some(err_msg.clone()));
+                return Err(err_msg);
             }
         }
 
@@ -459,18 +547,17 @@ async fn start_sidecar_and_wait(
         {
             if resp.status().is_success() {
                 {
-                    let mut slot = state.process.lock().map_err(|_| "State mutex poisoned")?;
+                    let mut slot = state.process.lock().map_err(|_| "Internal state lock error")?;
                     slot.ready = true;
                     slot.last_active = Instant::now();
                 }
-                emit_sidecar_status(app, "ready", Some(port), None);
+                emit_sidecar_status(app, "ready", None);
                 return Ok(port);
             }
         }
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
-    // Timed out — clean up child process
     {
         if let Ok(mut slot) = state.process.lock() {
             if let Some(child) = slot.child.take() {
@@ -479,8 +566,8 @@ async fn start_sidecar_and_wait(
             slot.ready = false;
         }
     }
-    let msg = "Timed out waiting for llama-server /health after 63 seconds.".to_string();
-    emit_sidecar_status(app, "error", None, Some(msg.clone()));
+    let msg = "The assistant took too long to warm up. Please try reconnecting.".to_string();
+    emit_sidecar_status(app, "error", Some(msg.clone()));
     Err(msg)
 }
 
@@ -506,8 +593,8 @@ async fn get_initial_state(
         }
     }
 
-    let (server_status, port, last_error) = {
-        let slot = state.process.lock().map_err(|_| "State mutex poisoned")?;
+    let (server_status, last_error) = {
+        let slot = state.process.lock().map_err(|_| "Internal state lock error")?;
         let status = if slot.child.is_some() && slot.ready {
             "ready"
         } else if slot.child.is_some() {
@@ -517,17 +604,14 @@ async fn get_initial_state(
         } else {
             "stopped"
         };
-        (status.to_string(), slot.port, slot.last_error.clone())
+        (status.to_string(), slot.last_error.clone())
     };
 
     Ok(AppBootstrap {
         model_ready: ready,
-        model_id: profile.model_id,
-        display_name: profile.display_name,
         total_bytes,
         downloaded_bytes,
         server_status,
-        port,
         last_error,
     })
 }
@@ -539,13 +623,13 @@ async fn cancel_download(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u16, String> {
+async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if state
         .is_downloading
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return Err("A model download is already in progress.".into());
+        return Err("Setup download is already running.".into());
     }
     let _dl_guard = DownloadFlagGuard(state.is_downloading.clone());
     state.download_cancel.store(false, Ordering::SeqCst);
@@ -554,7 +638,7 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
     let dir = models_base_dir(&app)?.join(&profile.model_id);
     fs::create_dir_all(&dir)
         .await
-        .map_err(|e| format!("Failed to create models folder {}: {e}", dir.display()))?;
+        .map_err(|e| format!("Could not create storage directory: {e}"))?;
 
     for mf in &profile.files {
         if is_file_verified(&dir, mf).await {
@@ -575,22 +659,20 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
         let mut resp = req
             .send()
             .await
-            .map_err(|e| format!("Network error connecting to Hugging Face: {e}"))?;
+            .map_err(|e| format!("Network connection error: {e}"))?;
 
-        // Handle 416 Range Not Satisfiable (e.g., .part was already completely downloaded)
         if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-            if let Ok(hash) = sha256_file_streaming(&part_path, Some(&state.download_cancel)).await
-            {
+            if let Ok(hash) = sha256_file_streaming(&part_path, Some(&state.download_cancel)).await {
                 if hash == mf.sha256.to_lowercase() {
                     fs::rename(&part_path, &final_path)
                         .await
-                        .map_err(|e| format!("Failed to finalize model file: {e}"))?;
+                        .map_err(|e| format!("Could not finalize assistant files: {e}"))?;
                     let len = fs::metadata(&final_path).await.map(|m| m.len()).unwrap_or(0);
-                    let _ = fs::write(&stamp_path, format!("{}:{len}", mf.sha256.to_lowercase())).await;
+                    let _ =
+                        fs::write(&stamp_path, format!("{}:{len}", mf.sha256.to_lowercase())).await;
                     continue;
                 }
             }
-            // Corrupt oversized .part — remove and retry from byte 0
             let _ = fs::remove_file(&part_path).await;
             existing_len = 0;
             resp = state
@@ -598,19 +680,14 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
                 .get(&mf.url)
                 .send()
                 .await
-                .map_err(|e| format!("Network error retrying download: {e}"))?;
+                .map_err(|e| format!("Network error while retrying download: {e}"))?;
         }
 
         if !resp.status().is_success() {
-            let err = format!(
-                "Download server returned HTTP {} for {}",
-                resp.status(),
-                mf.name
-            );
+            let err = format!("Download server returned HTTP {}", resp.status());
             let _ = app.emit(
                 "model-download-progress",
                 DownloadProgressPayload {
-                    file: mf.name.clone(),
                     downloaded: existing_len,
                     total: mf.bytes,
                     speed_bps: 0,
@@ -632,10 +709,9 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
                 .append(true)
                 .open(&part_path)
                 .await
-                .map_err(|e| format!("Cannot open partial file for resume: {e}"))?;
+                .map_err(|e| format!("Cannot resume partial download file: {e}"))?;
             (existing_len, total, f)
         } else {
-            // Server returned 200 OK — truncate .part from byte 0 so we do not double-append
             let total = resp.content_length().unwrap_or(mf.bytes);
             let f = OpenOptions::new()
                 .create(true)
@@ -643,7 +719,7 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
                 .truncate(true)
                 .open(&part_path)
                 .await
-                .map_err(|e| format!("Cannot create download file on disk: {e}"))?;
+                .map_err(|e| format!("Cannot write download file to disk: {e}"))?;
             (0u64, total, f)
         };
 
@@ -657,12 +733,11 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
                 let _ = app.emit(
                     "model-download-progress",
                     DownloadProgressPayload {
-                        file: mf.name.clone(),
                         downloaded,
                         total,
                         speed_bps: 0,
                         status: "paused".into(),
-                        message: Some("Download paused. Click Resume whenever you're ready.".into()),
+                        message: None,
                     },
                 );
                 return Err("Download paused.".into());
@@ -674,7 +749,8 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
             )
             .await
             .map_err(|_| {
-                "Connection stalled for 30 seconds. Check your internet and click Resume.".to_string()
+                "Connection stalled. Progress is saved — check your Wi-Fi and click Continue."
+                    .to_string()
             })?;
 
             let Some(chunk_res) = next_chunk else {
@@ -682,12 +758,12 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
             };
 
             let chunk = chunk_res.map_err(|e| {
-                format!("Stream interrupted ({e}). Progress is saved — click Resume to continue.")
+                format!("Download interrupted ({e}). Progress is saved — click Continue.")
             })?;
 
             file.write_all(&chunk)
                 .await
-                .map_err(|e| format!("Disk write error (check free space): {e}"))?;
+                .map_err(|e| format!("Disk write error (check available storage space): {e}"))?;
 
             let len = chunk.len() as u64;
             downloaded += len;
@@ -699,7 +775,6 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
                 let _ = app.emit(
                     "model-download-progress",
                     DownloadProgressPayload {
-                        file: mf.name.clone(),
                         downloaded,
                         total,
                         speed_bps,
@@ -714,32 +789,29 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
 
         file.flush()
             .await
-            .map_err(|e| format!("Failed flushing model file to disk: {e}"))?;
+            .map_err(|e| format!("Failed saving downloaded file: {e}"))?;
         drop(file);
 
         let _ = app.emit(
             "model-download-progress",
             DownloadProgressPayload {
-                file: mf.name.clone(),
                 downloaded,
                 total: downloaded.max(total),
                 speed_bps: 0,
                 status: "verifying".into(),
-                message: Some("Verifying SHA-256 checksum...".into()),
+                message: None,
             },
         );
 
         let actual_hash = sha256_file_streaming(&part_path, Some(&state.download_cancel)).await?;
         if actual_hash != mf.sha256.to_lowercase() {
             let _ = fs::remove_file(&part_path).await;
-            let err = format!(
-                "SHA-256 checksum mismatch for {} (expected {}, got {}). Corrupt partial file deleted — please retry.",
-                mf.name, mf.sha256, actual_hash
-            );
+            let err =
+                "Downloaded file was incomplete or corrupted and has been reset. Please try again."
+                    .to_string();
             let _ = app.emit(
                 "model-download-progress",
                 DownloadProgressPayload {
-                    file: mf.name.clone(),
                     downloaded: 0,
                     total,
                     speed_bps: 0,
@@ -752,8 +824,11 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
 
         fs::rename(&part_path, &final_path)
             .await
-            .map_err(|e| format!("Failed renaming verified model file: {e}"))?;
-        let final_len = fs::metadata(&final_path).await.map(|m| m.len()).unwrap_or(downloaded);
+            .map_err(|e| format!("Could not finalize assistant installation: {e}"))?;
+        let final_len = fs::metadata(&final_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(downloaded);
         let _ = fs::write(
             &stamp_path,
             format!("{}:{final_len}", mf.sha256.to_lowercase()),
@@ -764,25 +839,23 @@ async fn download_model(app: AppHandle, state: State<'_, AppState>) -> Result<u1
     let _ = app.emit(
         "model-download-progress",
         DownloadProgressPayload {
-            file: profile.display_name.clone(),
             downloaded: 1,
             total: 1,
             speed_bps: 0,
             status: "ready".into(),
-            message: Some("Model verified. Starting local AI server...".into()),
+            message: None,
         },
     );
 
-    start_sidecar_and_wait(&app, &state, &profile).await
+    start_sidecar_and_wait(&app, &state, &profile).await?;
+    Ok(())
 }
 
 #[tauri::command]
-async fn ensure_sidecar_running(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<u16, String> {
+async fn ensure_sidecar_running(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let profile = resolve_profile(&app, &state.http).await?;
-    start_sidecar_and_wait(&app, &state, &profile).await
+    start_sidecar_and_wait(&app, &state, &profile).await?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -797,6 +870,7 @@ async fn send_chat_stream(
     state: State<'_, AppState>,
     request_id: String,
     messages: Vec<ChatMessage>,
+    allow_online_tools: bool,
 ) -> Result<(), String> {
     state.chat_cancel.store(false, Ordering::SeqCst);
     let profile = resolve_profile(&app, &state.http).await?;
@@ -809,31 +883,21 @@ async fn send_chat_stream(
     };
 
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let body = serde_json::json!({
-        "messages": messages,
-        "stream": true,
-        "temperature": 1.0,
-        "top_p": 0.95
-    });
+    let tool_defs = tools::tool_definitions(allow_online_tools);
 
-    let resp = state
-        .http
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Failed connecting to local AI server on port {port}: {e}"))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err_body = resp.text().await.unwrap_or_default();
-        return Err(format!("Local AI server returned HTTP {status}: {err_body}"));
+    let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len() + 6);
+    api_messages.push(serde_json::json!({
+        "role": "system",
+        "content": ASSISTANT_SYSTEM_PROMPT
+    }));
+    for m in messages {
+        api_messages.push(serde_json::json!({
+            "role": m.role,
+            "content": m.content
+        }));
     }
 
-    let mut stream = resp.bytes_stream();
-    let mut pending: Vec<u8> = Vec::with_capacity(1024);
-
-    while let Some(chunk_res) = stream.next().await {
+    for round in 0..=MAX_TOOL_ROUNDS {
         if state.chat_cancel.load(Ordering::SeqCst) {
             let _ = app.emit(
                 "chat-stream",
@@ -847,40 +911,113 @@ async fn send_chat_stream(
             return Ok(());
         }
 
-        let chunk = chunk_res.map_err(|e| format!("Lost stream from local server: {e}"))?;
-        pending.extend_from_slice(&chunk);
+        let allow_tools_this_round = round < MAX_TOOL_ROUNDS;
+        let body = if allow_tools_this_round {
+            serde_json::json!({
+                "messages": api_messages,
+                "tools": tool_defs,
+                "tool_choice": "auto",
+                "stream": true,
+                "temperature": 0.4,
+                "top_p": 0.95
+            })
+        } else {
+            serde_json::json!({
+                "messages": api_messages,
+                "stream": true,
+                "temperature": 0.6,
+                "top_p": 0.95
+            })
+        };
 
-        while let Some(nl_idx) = pending.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = pending.drain(..=nl_idx).collect();
-            let line = String::from_utf8_lossy(&line_bytes);
-            let trimmed = line.trim();
+        let resp = state
+            .http
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("Lost connection to local assistant engine: {e}"))?;
 
-            if let Some(raw_data) = trimmed.strip_prefix("data:") {
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            return Err(format!("Assistant engine error ({status}): {err_body}"));
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut pending: Vec<u8> = Vec::with_capacity(1024);
+        let mut sanitizer = ContentSanitizer::default();
+        let mut assistant_text = String::new();
+        let mut tool_calls_map: BTreeMap<usize, ToolCallAccum> = BTreeMap::new();
+
+        'sse: while let Some(chunk_res) = stream.next().await {
+            if state.chat_cancel.load(Ordering::SeqCst) {
+                let _ = app.emit(
+                    "chat-stream",
+                    ChatStreamPayload {
+                        request_id,
+                        delta: String::new(),
+                        done: true,
+                        error: None,
+                    },
+                );
+                return Ok(());
+            }
+
+            let chunk = chunk_res.map_err(|e| format!("Response stream interrupted: {e}"))?;
+            pending.extend_from_slice(&chunk);
+
+            while let Some(nl_idx) = pending.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = pending.drain(..=nl_idx).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                let trimmed = line.trim();
+
+                let Some(raw_data) = trimmed.strip_prefix("data:") else {
+                    continue;
+                };
                 let data = raw_data.trim();
                 if data == "[DONE]" {
-                    let _ = app.emit(
-                        "chat-stream",
-                        ChatStreamPayload {
-                            request_id,
-                            delta: String::new(),
-                            done: true,
-                            error: None,
-                        },
-                    );
-                    return Ok(());
+                    break 'sse;
                 }
 
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
-                    if let Some(content) = parsed["choices"][0]["delta"]["content"].as_str() {
-                        if !content.is_empty() {
-                            if let Ok(mut slot) = state.process.lock() {
-                                slot.last_active = Instant::now();
+                let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) else {
+                    continue;
+                };
+                let delta = &parsed["choices"][0]["delta"];
+
+                if let Some(tc_arr) = delta["tool_calls"].as_array() {
+                    for tc in tc_arr {
+                        let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+                        let entry = tool_calls_map.entry(idx).or_default();
+                        if let Some(id_str) = tc["id"].as_str() {
+                            if entry.id.is_empty() && !id_str.is_empty() {
+                                entry.id = id_str.to_string();
                             }
+                        }
+                        if let Some(fn_name) = tc["function"]["name"].as_str() {
+                            if entry.name.is_empty() && !fn_name.is_empty() {
+                                entry.name = fn_name.to_string();
+                            }
+                        }
+                        if let Some(fn_args) = tc["function"]["arguments"].as_str() {
+                            entry.arguments.push_str(fn_args);
+                        }
+                    }
+                }
+
+                if let Some(content) = delta["content"].as_str() {
+                    if !content.is_empty() {
+                        if let Ok(mut slot) = state.process.lock() {
+                            slot.last_active = Instant::now();
+                        }
+                        let clean_delta = sanitizer.push(content);
+                        if !clean_delta.is_empty() {
+                            assistant_text.push_str(&clean_delta);
                             let _ = app.emit(
                                 "chat-stream",
                                 ChatStreamPayload {
                                     request_id: request_id.clone(),
-                                    delta: content.to_string(),
+                                    delta: clean_delta,
                                     done: false,
                                     error: None,
                                 },
@@ -889,6 +1026,110 @@ async fn send_chat_stream(
                     }
                 }
             }
+        }
+
+        let tail = sanitizer.flush();
+        if !tail.is_empty() {
+            assistant_text.push_str(&tail);
+            let _ = app.emit(
+                "chat-stream",
+                ChatStreamPayload {
+                    request_id: request_id.clone(),
+                    delta: tail,
+                    done: false,
+                    error: None,
+                },
+            );
+        }
+
+        // No tools requested — final answer has finished streaming
+        if tool_calls_map.is_empty() {
+            let _ = app.emit(
+                "chat-stream",
+                ChatStreamPayload {
+                    request_id,
+                    delta: String::new(),
+                    done: true,
+                    error: None,
+                },
+            );
+            return Ok(());
+        }
+
+        // Build OpenAI assistant tool_calls history message with distinct IDs per index
+        let mut assistant_tool_calls = Vec::with_capacity(tool_calls_map.len());
+        let mut resolved_calls = Vec::with_capacity(tool_calls_map.len());
+
+        for (idx, accum) in tool_calls_map {
+            if accum.name.is_empty() {
+                continue;
+            }
+            let unique_id = format!("call_r{round}_i{idx}");
+            let cleaned_args_str = accum.arguments.replace("<|\"|>", "");
+            let parsed_args: serde_json::Value = serde_json::from_str(&cleaned_args_str)
+                .unwrap_or_else(|_| serde_json::json!({}));
+            let normalized_args_str = parsed_args.to_string();
+
+            assistant_tool_calls.push(serde_json::json!({
+                "id": unique_id,
+                "type": "function",
+                "function": {
+                    "name": accum.name,
+                    "arguments": normalized_args_str
+                }
+            }));
+            resolved_calls.push((unique_id, accum.name, parsed_args));
+        }
+
+        if resolved_calls.is_empty() {
+            let _ = app.emit(
+                "chat-stream",
+                ChatStreamPayload {
+                    request_id,
+                    delta: String::new(),
+                    done: true,
+                    error: None,
+                },
+            );
+            return Ok(());
+        }
+
+        api_messages.push(serde_json::json!({
+            "role": "assistant",
+            "content": assistant_text,
+            "tool_calls": assistant_tool_calls
+        }));
+
+        // Execute each requested tool and report plain-English progress to the UI
+        for (call_id, fn_name, args_val) in resolved_calls {
+            let _ = app.emit(
+                "chat-tool-activity",
+                ToolActivityPayload {
+                    request_id: request_id.clone(),
+                    step_id: call_id.clone(),
+                    label: tools::friendly_tool_label(&fn_name, &args_val, false),
+                    status: "running".into(),
+                },
+            );
+
+            let tool_output = tools::execute_tool(&app, &state.http, &fn_name, &args_val).await;
+
+            let _ = app.emit(
+                "chat-tool-activity",
+                ToolActivityPayload {
+                    request_id: request_id.clone(),
+                    step_id: call_id.clone(),
+                    label: tools::friendly_tool_label(&fn_name, &args_val, true),
+                    status: "done".into(),
+                },
+            );
+
+            api_messages.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": fn_name,
+                "content": tool_output
+            }));
         }
     }
 
@@ -921,7 +1162,7 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
 pub fn build_app() -> tauri::App {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("LocalAIDesk/0.1.0")
+        .user_agent("PersonalAssistantDesktop/0.2.0")
         .build()
         .expect("Failed to construct HTTP client");
 
@@ -955,7 +1196,6 @@ pub fn build_app() -> tauri::App {
         .plugin(tauri_plugin_shell::init())
         .manage(app_state)
         .setup(move |app| {
-            // 1. Auto-start local port on launch if model is already verified on disk
             let boot_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = boot_handle.state::<AppState>();
@@ -966,7 +1206,6 @@ pub fn build_app() -> tauri::App {
                 }
             });
 
-            // 2. Idle memory saver: unload sidecar after 3 min of inactivity (never mid-stream)
             let idle_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -981,7 +1220,8 @@ pub fn build_app() -> tauri::App {
                         if let Ok(mut slot) = idle_process.lock() {
                             if slot.child.is_some()
                                 && slot.ready
-                                && slot.last_active.elapsed() > Duration::from_secs(IDLE_UNLOAD_SECS)
+                                && slot.last_active.elapsed()
+                                    > Duration::from_secs(IDLE_UNLOAD_SECS)
                             {
                                 slot.ready = false;
                                 if let Some(child) = slot.child.take() {
@@ -996,7 +1236,7 @@ pub fn build_app() -> tauri::App {
                         }
                     };
                     if should_unload {
-                        emit_sidecar_status(&idle_handle, "sleeping", None, None);
+                        emit_sidecar_status(&idle_handle, "sleeping", None);
                     }
                 }
             });
