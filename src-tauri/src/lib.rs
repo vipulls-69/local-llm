@@ -1539,20 +1539,27 @@ pub fn build_app() -> tauri::App {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            get_initial_state,
-            download_model,
-            cancel_download,
-            ensure_sidecar_running,
-            send_chat_stream,
-            stop_chat_stream,
-            clear_chat_memory,
-            list_chat_threads,
-            load_chat_thread,
-            save_chat_thread,
-            rename_chat_thread,
-            delete_chat_thread
-        ])
+      .invoke_handler(tauri::generate_handler![
+                  get_initial_state,
+                  download_model,
+                  cancel_download,
+                  ensure_sidecar_running,
+                  send_chat_stream,
+                  stop_chat_stream,
+                  clear_chat_memory,
+                  list_chat_threads,
+                  load_chat_thread,
+                  save_chat_thread,
+                  rename_chat_thread,
+                  delete_chat_thread,
+                  get_lists_and_notes,
+                  add_user_task,
+                  toggle_user_task,
+                  delete_user_task,
+                  clear_completed_user_tasks,
+                  add_user_note,
+                  delete_user_note
+              ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
 }
