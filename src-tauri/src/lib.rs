@@ -114,35 +114,23 @@ pub struct ToolActivityPayload {
 
 #[derive(Default)]
 struct ToolCallAccum {
-    id: String,
     name: String,
     arguments: String,
 }
 
 #[derive(Default)]
 pub struct SessionMemory {
-    pub active_topic: Option<String>,
     pub research_blocks: VecDeque<ResearchBlock>,
 }
 
 impl SessionMemory {
-    fn clear(&mut self) {
-        self.active_topic = None;
-        self.research_blocks.clear();
-    }
-
-    fn record_research(&mut self, topic: String, query: String, summary: String) {
-        // Replace existing entry with the same query, or keep the 3 most recent lookups
+    fn record_research(&mut self, query: String, summary: String) {
         self.research_blocks
             .retain(|b| !b.query.eq_ignore_ascii_case(&query));
-        if self.research_blocks.len() >= 3 {
+        if self.research_blocks.len() >= 4 {
             self.research_blocks.pop_front();
         }
-        self.research_blocks.push_back(ResearchBlock {
-            topic,
-            query,
-            summary,
-        });
+        self.research_blocks.push_back(ResearchBlock { query, summary });
     }
 }
 
@@ -332,8 +320,6 @@ async fn resolve_profile(app: &AppHandle, http: &reqwest::Client) -> Result<Mode
     select_profile_from_manifest(&fallback)
 }
 
-/// Ensures clean alternating `user` -> `assistant` -> `user` turns for Gemma's Jinja template
-/// and trims very long threads on a clean `user` boundary.
 fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
     let mut cleaned: Vec<ChatMessage> = Vec::with_capacity(raw.len());
 
@@ -509,7 +495,6 @@ async fn start_sidecar_and_wait(
     let ctx_arg = effective_ctx.to_string();
     let port_arg = port.to_string();
 
-    // `-np 1` dedicates the full 16,384-token context window to this single desktop user
     let sidecar_cmd = app
         .shell()
         .sidecar("llama-server")
@@ -1067,65 +1052,64 @@ async fn send_chat_stream(
         process: state.process.clone(),
     };
 
-    // Infer active topic for THIS specific conversation thread
-    let (active_topic, existing_research) = {
-        let mut map = state
-            .session_memories
-            .lock()
-            .map_err(|_| "Session memory lock error")?;
-        let mem = map.entry(thread_id.clone()).or_default();
-        let inferred = tools::infer_active_topic(&clean_history, mem.active_topic.as_deref());
-        if inferred.is_some() {
-            mem.active_topic = inferred;
-        }
-        let snapshot: Vec<ResearchBlock> = mem.research_blocks.iter().cloned().collect();
-        (mem.active_topic.clone(), snapshot)
-    };
+    let existing_research: Vec<ResearchBlock> = state
+        .session_memories
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(&thread_id)
+                .map(|m| m.research_blocks.iter().cloned().collect())
+        })
+        .unwrap_or_default();
 
-    let has_prior_turns = clean_history.len() > 1;
+    // Let the LLM router decide across any domain whether live web search is needed
     if allow_online_tools {
-        if let Some(last_user) = clean_history.iter().rev().find(|m| m.role == "user") {
-            if let Some(resolved_query) = tools::plan_proactive_web_query(
-                &last_user.content,
-                has_prior_turns,
-                active_topic.as_deref(),
-                &existing_research,
-            ) {
-                let step_id = "auto_web_prefetch".to_string();
-                let args_val = serde_json::json!({ "query": resolved_query });
-
+        if let Some(routed) =
+            tools::route_search_with_llm(&state.http, port, &clean_history, &existing_research).await
+        {
+            if state.chat_cancel.load(Ordering::SeqCst) {
                 let _ = app.emit(
-                    "chat-tool-activity",
-                    ToolActivityPayload {
-                        request_id: request_id.clone(),
-                        step_id: step_id.clone(),
-                        label: tools::friendly_tool_label("web_search", &args_val, false),
-                        status: "running".into(),
+                    "chat-stream",
+                    ChatStreamPayload {
+                        request_id,
+                        delta: String::new(),
+                        done: true,
+                        error: None,
                     },
                 );
+                return Ok(());
+            }
 
-                let live_summary = tools::run_web_search(&state.http, &resolved_query).await;
+            let step_id = "auto_web_prefetch".to_string();
+            let args_val = serde_json::json!({ "query": routed.query });
 
-                let _ = app.emit(
-                    "chat-tool-activity",
-                    ToolActivityPayload {
-                        request_id: request_id.clone(),
-                        step_id,
-                        label: tools::friendly_tool_label("web_search", &args_val, true),
-                        status: "done".into(),
-                    },
-                );
+            let _ = app.emit(
+                "chat-tool-activity",
+                ToolActivityPayload {
+                    request_id: request_id.clone(),
+                    step_id: step_id.clone(),
+                    label: tools::friendly_tool_label("web_search", &args_val, false),
+                    status: "running".into(),
+                },
+            );
 
-                let topic_for_block = active_topic
-                    .clone()
-                    .unwrap_or_else(|| resolved_query.clone());
-                if let Ok(mut map) = state.session_memories.lock() {
-                    map.entry(thread_id.clone()).or_default().record_research(
-                        topic_for_block,
-                        resolved_query,
-                        live_summary,
-                    );
-                }
+            let live_summary =
+                tools::run_web_search(&state.http, &routed.query, routed.entity.as_deref()).await;
+
+            let _ = app.emit(
+                "chat-tool-activity",
+                ToolActivityPayload {
+                    request_id: request_id.clone(),
+                    step_id,
+                    label: tools::friendly_tool_label("web_search", &args_val, true),
+                    status: "done".into(),
+                },
+            );
+
+            if let Ok(mut map) = state.session_memories.lock() {
+                map.entry(thread_id.clone())
+                    .or_default()
+                    .record_research(routed.query, live_summary);
             }
         }
     }
@@ -1148,7 +1132,6 @@ async fn send_chat_stream(
         "role": "system",
         "content": tools::build_system_prompt(
             allow_online_tools,
-            active_topic.as_deref(),
             &updated_research,
             response_style.as_deref(),
             language.as_deref(),
@@ -1255,11 +1238,6 @@ async fn send_chat_stream(
                     for tc in tc_arr {
                         let idx = tc["index"].as_u64().unwrap_or(0) as usize;
                         let entry = tool_calls_map.entry(idx).or_default();
-                        if let Some(id_str) = tc["id"].as_str() {
-                            if entry.id.is_empty() && !id_str.is_empty() {
-                                entry.id = id_str.to_string();
-                            }
-                        }
                         if let Some(fn_name) = tc["function"]["name"].as_str() {
                             if entry.name.is_empty() && !fn_name.is_empty() {
                                 entry.name = fn_name.to_string();
@@ -1330,22 +1308,8 @@ async fn send_chat_stream(
             }
             let unique_id = format!("call_r{round}_i{idx}");
             let cleaned_args_str = accum.arguments.replace("<|\"|>", "");
-            let mut parsed_args: serde_json::Value = serde_json::from_str(&cleaned_args_str)
+            let parsed_args: serde_json::Value = serde_json::from_str(&cleaned_args_str)
                 .unwrap_or_else(|_| serde_json::json!({}));
-
-            if matches!(accum.name.as_str(), "web_search" | "search_reference") {
-                if let Some(q) = parsed_args["query"].as_str() {
-                    parsed_args["query"] = serde_json::Value::String(
-                        tools::contextualize_tool_query(q, active_topic.as_deref()),
-                    );
-                }
-            } else if accum.name == "get_latest_news" {
-                if let Some(t) = parsed_args["topic"].as_str() {
-                    parsed_args["topic"] = serde_json::Value::String(
-                        tools::contextualize_tool_query(t, active_topic.as_deref()),
-                    );
-                }
-            }
 
             let normalized_args_str = parsed_args.to_string();
             assistant_tool_calls.push(serde_json::json!({
@@ -1389,27 +1353,20 @@ async fn send_chat_stream(
                 },
             );
 
-            let tool_output = tools::execute_tool(
-                &app,
-                &state.http,
-                &fn_name,
-                &args_val,
-                active_topic.as_deref(),
-            )
-            .await;
+            let tool_output = tools::execute_tool(&app, &state.http, &fn_name, &args_val).await;
 
             if matches!(fn_name.as_str(), "web_search" | "search_reference" | "get_latest_news") {
                 let q = args_val["query"]
                     .as_str()
                     .or_else(|| args_val["topic"].as_str())
                     .unwrap_or("")
+                    .trim()
                     .to_string();
-                let topic_for_block = active_topic.clone().unwrap_or_else(|| q.clone());
                 if !q.is_empty() {
                     if let Ok(mut map) = state.session_memories.lock() {
                         map.entry(thread_id.clone())
                             .or_default()
-                            .record_research(topic_for_block, q, tool_output.clone());
+                            .record_research(q, tool_output.clone());
                     }
                 }
             }
@@ -1462,7 +1419,7 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
 pub fn build_app() -> tauri::App {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("PersonalAssistantDesktop/0.4.0")
+        .user_agent("CraftGPTDesktop/0.7.0")
         .build()
         .expect("Failed to construct HTTP client");
 
@@ -1545,27 +1502,27 @@ pub fn build_app() -> tauri::App {
 
             Ok(())
         })
-      .invoke_handler(tauri::generate_handler![
-                  get_initial_state,
-                  download_model,
-                  cancel_download,
-                  ensure_sidecar_running,
-                  send_chat_stream,
-                  stop_chat_stream,
-                  clear_chat_memory,
-                  list_chat_threads,
-                  load_chat_thread,
-                  save_chat_thread,
-                  rename_chat_thread,
-                  delete_chat_thread,
-                  get_lists_and_notes,
-                  add_user_task,
-                  toggle_user_task,
-                  delete_user_task,
-                  clear_completed_user_tasks,
-                  add_user_note,
-                  delete_user_note
-              ])
+        .invoke_handler(tauri::generate_handler![
+            get_initial_state,
+            download_model,
+            cancel_download,
+            ensure_sidecar_running,
+            send_chat_stream,
+            stop_chat_stream,
+            clear_chat_memory,
+            list_chat_threads,
+            load_chat_thread,
+            save_chat_thread,
+            rename_chat_thread,
+            delete_chat_thread,
+            get_lists_and_notes,
+            add_user_task,
+            toggle_user_task,
+            delete_user_task,
+            clear_completed_user_tasks,
+            add_user_note,
+            delete_user_note
+        ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
 }
