@@ -7,7 +7,12 @@ export default function App() {
   const ai = useLocalAi();
 
   if (ai.loadingInit) {
-    return <div className="loading-screen">Opening your assistant...</div>;
+    return (
+      <div className="craft-root">
+        <div className="ambient-glow" aria-hidden="true" />
+        <div className="loading-screen">Opening CraftGPT...</div>
+      </div>
+    );
   }
 
   if (!ai.modelReady) {
@@ -29,13 +34,17 @@ export default function App() {
     <ChatView
       serverStatus={ai.serverStatus}
       allowOnlineTools={ai.allowOnlineTools}
+      assistantMode={ai.assistantMode}
+      onSelectMode={ai.setAssistantMode}
+      language={ai.language}
+      onSelectLanguage={ai.setLanguage}
+      userName={ai.userName}
+      onSaveUserName={ai.saveUserProfile}
       threads={ai.threads}
       activeThreadId={ai.activeThreadId}
       messages={ai.messages}
       isStreaming={ai.isStreaming}
       error={ai.error}
-      tasks={ai.tasks}
-      notes={ai.notes}
       timers={ai.timers}
       onSend={ai.sendMessage}
       onStop={ai.stopGeneration}
@@ -45,14 +54,9 @@ export default function App() {
       onDeleteThread={ai.deleteThread}
       onReconnect={ai.reconnectAssistant}
       onToggleOnlineTools={ai.toggleOnlineTools}
-      onDismissError={ai.dismissError}
-      onAddTask={ai.addTaskManual}
-      onToggleTask={ai.toggleTaskManual}
-      onDeleteTask={ai.deleteTaskManual}
-      onClearCompletedTasks={ai.clearCompletedTasks}
-      onAddNote={ai.addNoteManual}
-      onDeleteNote={ai.deleteNoteManual}
       onDismissTimer={ai.dismissTimer}
+      onReportError={ai.reportClientError}
+      onDismissError={ai.dismissError}
     />
   );
 }
