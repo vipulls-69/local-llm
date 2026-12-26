@@ -1,7 +1,7 @@
 [package]
 name = "local-ai-desk"
 version = "0.1.0"
-description = "Local AI Chat Desktop App"
+description = "Personal Assistant Desktop App"
 edition = "2021"
 
 [lib]
@@ -19,4 +19,5 @@ serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
 sha2 = "0.10"
+chrono = "0.4"
 tokio = { version = "1", features = ["fs", "io-util", "sync", "time", "macros"] }
