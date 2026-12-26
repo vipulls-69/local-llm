@@ -885,21 +885,21 @@ async fn send_chat_stream(
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
     let tool_defs = tools::tool_definitions(allow_online_tools);
 
-let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len() + 8);
+let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len() + 6);
     api_messages.push(serde_json::json!({
         "role": "system",
         "content": tools::build_system_prompt(allow_online_tools)
     }));
-    for m in &messages {
-        api_messages.push(serde_json::json!({
-            "role": m.role,
-            "content": m.content
-        }));
-    }
+
+    // Run proactive web/Wikipedia/news lookup BEFORE building the final user turn so the
+    // present-day clock anchor and verified timeline facts sit directly inside the final user message
+    // (rather than a trailing "system" turn that Gemma's Jinja template can drop).
+    let last_user_idx = messages.iter().rposition(|m| m.role == "user");
+    let mut prefetched_facts: Option<String> = None;
 
     if allow_online_tools {
-        if let Some(last_user) = messages.iter().rev().find(|m| m.role == "user") {
-            if let Some(auto_query) = tools::detect_proactive_web_query(&last_user.content) {
+        if let Some(idx) = last_user_idx {
+            if let Some(auto_query) = tools::detect_proactive_web_query(&messages[idx].content) {
                 let step_id = "auto_web_prefetch".to_string();
                 let args_val = serde_json::json!({ "query": auto_query });
 
@@ -925,14 +925,22 @@ let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len()
                     },
                 );
 
-                api_messages.push(serde_json::json!({
-                    "role": "system",
-                    "content": format!(
-                        "Verified live web & Wikipedia results retrieved just now for the user's question (prioritize exact dates, names, and numbers from here over built-in memory):\n{}",
-                        live_facts
-                    )
-                }));
+                prefetched_facts = Some(live_facts);
             }
+        }
+    }
+
+    for (idx, m) in messages.iter().enumerate() {
+        if Some(idx) == last_user_idx {
+            api_messages.push(serde_json::json!({
+                "role": "user",
+                "content": tools::build_user_turn_payload(&m.content, prefetched_facts.as_deref())
+            }));
+        } else {
+            api_messages.push(serde_json::json!({
+                "role": m.role,
+                "content": m.content
+            }));
         }
     }
 
