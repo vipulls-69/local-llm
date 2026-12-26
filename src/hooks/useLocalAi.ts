@@ -7,9 +7,13 @@ import type {
   ChatThreadSummary,
   DownloadProgressPayload,
   FriendlyError,
+  ListsAndNotesSnapshot,
+  SavedNote,
   ServerStatus,
   SidecarStatusPayload,
   StoredChatThread,
+  TimerUpdatePayload,
+  TodoItem,
   ToolActivityPayload,
   UiChatMessage,
 } from "../types";
@@ -79,7 +83,10 @@ export function useLocalAi() {
   const messagesRef = useRef<UiChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
 
-  // Synchronous ref update so event listeners always read the latest messages array immediately
+  const [tasks, setTasks] = useState<TodoItem[]>([]);
+  const [notes, setNotes] = useState<SavedNote[]>([]);
+  const [timers, setTimers] = useState<TimerUpdatePayload[]>([]);
+
   const updateMessages = useCallback(
     (updater: (prev: UiChatMessage[]) => UiChatMessage[]) => {
       const next = updater(messagesRef.current);
@@ -89,6 +96,16 @@ export function useLocalAi() {
     },
     []
   );
+
+  const refreshListsAndNotes = useCallback(async () => {
+    try {
+      const snap = await invoke<ListsAndNotesSnapshot>("get_lists_and_notes");
+      setTasks(snap.tasks);
+      setNotes(snap.notes);
+    } catch {
+      // Ignore if storage not initialized yet
+    }
+  }, []);
 
   const upsertThreadSummary = useCallback((summary: ChatThreadSummary) => {
     setThreads((prev) => {
@@ -207,10 +224,37 @@ export function useLocalAi() {
       }
       unlisteners.push(unChat);
 
+      const unLists = await listen("tasks-notes-updated", () => {
+        if (!disposed) void refreshListsAndNotes();
+      });
+      if (disposed) {
+        unLists();
+        return;
+      }
+      unlisteners.push(unLists);
+
+      const unTimer = await listen<TimerUpdatePayload>("timer-updated", (e) => {
+        if (disposed) return;
+        const t = e.payload;
+        setTimers((prev) => {
+          const exists = prev.some((x) => x.id === t.id);
+          return exists ? prev.map((x) => (x.id === t.id ? t : x)) : [...prev, t];
+        });
+      });
+      if (disposed) {
+        unTimer();
+        return;
+      }
+      unlisteners.push(unTimer);
+
       try {
-        const [boot, savedThreads] = await Promise.all([
+        const [boot, savedThreads, listsSnap] = await Promise.all([
           invoke<AppBootstrap>("get_initial_state"),
           invoke<ChatThreadSummary[]>("list_chat_threads").catch(() => []),
+          invoke<ListsAndNotesSnapshot>("get_lists_and_notes").catch(() => ({
+            tasks: [],
+            notes: [],
+          })),
         ]);
         if (disposed) return;
         setModelReady(boot.model_ready);
@@ -218,6 +262,8 @@ export function useLocalAi() {
         setDownloadedBytes(boot.downloaded_bytes);
         setServerStatus(boot.server_status);
         setThreads(savedThreads);
+        setTasks(listsSnap.tasks);
+        setNotes(listsSnap.notes);
         if (boot.last_error) setError(toFriendlyError(boot.last_error));
       } catch (err) {
         if (!disposed) setError(toFriendlyError(String(err)));
@@ -231,7 +277,7 @@ export function useLocalAi() {
       disposed = true;
       unlisteners.forEach((fn) => fn());
     };
-  }, [persistSnapshot, updateMessages]);
+  }, [persistSnapshot, refreshListsAndNotes, updateMessages]);
 
   const startOrResumeDownload = useCallback(async () => {
     setError(null);
@@ -278,7 +324,6 @@ export function useLocalAi() {
       setIsStreaming(false);
     }
 
-    // If already sitting on an empty new chat, keep it
     if (messagesRef.current.length === 0) {
       setError(null);
       return;
@@ -396,7 +441,6 @@ export function useLocalAi() {
       updateMessages(() => [...priorNonEmpty, userMsg, assistantPlaceholder]);
       setIsStreaming(true);
 
-      // Save user turn immediately so the thread appears in the sidebar right away
       void persistSnapshot(currentMeta, [...priorNonEmpty, userMsg]);
 
       try {
@@ -430,6 +474,42 @@ export function useLocalAi() {
     }
   }, [persistSnapshot]);
 
+  // --- Drawer Manual Actions ---
+  const addTaskManual = useCallback(async (task: string, category: string) => {
+    const snap = await invoke<ListsAndNotesSnapshot>("add_user_task", { task, category });
+    setTasks(snap.tasks);
+    setNotes(snap.notes);
+  }, []);
+
+  const toggleTaskManual = useCallback(async (id: number) => {
+    const snap = await invoke<ListsAndNotesSnapshot>("toggle_user_task", { id });
+    setTasks(snap.tasks);
+  }, []);
+
+  const deleteTaskManual = useCallback(async (id: number) => {
+    const snap = await invoke<ListsAndNotesSnapshot>("delete_user_task", { id });
+    setTasks(snap.tasks);
+  }, []);
+
+  const clearCompletedTasks = useCallback(async () => {
+    const snap = await invoke<ListsAndNotesSnapshot>("clear_completed_user_tasks");
+    setTasks(snap.tasks);
+  }, []);
+
+  const addNoteManual = useCallback(async (content: string) => {
+    const snap = await invoke<ListsAndNotesSnapshot>("add_user_note", { content });
+    setNotes(snap.notes);
+  }, []);
+
+  const deleteNoteManual = useCallback(async (id: number) => {
+    const snap = await invoke<ListsAndNotesSnapshot>("delete_user_note", { id });
+    setNotes(snap.notes);
+  }, []);
+
+  const dismissTimer = useCallback((id: number) => {
+    setTimers((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
   const toggleOnlineTools = useCallback(() => {
     setAllowOnlineTools((prev) => !prev);
   }, []);
@@ -451,6 +531,9 @@ export function useLocalAi() {
     activeThreadId,
     messages,
     isStreaming,
+    tasks,
+    notes,
+    timers,
     startOrResumeDownload,
     pauseDownload,
     reconnectAssistant,
@@ -460,6 +543,13 @@ export function useLocalAi() {
     deleteThread,
     sendMessage,
     stopGeneration,
+    addTaskManual,
+    toggleTaskManual,
+    deleteTaskManual,
+    clearCompletedTasks,
+    addNoteManual,
+    deleteNoteManual,
+    dismissTimer,
     toggleOnlineTools,
     dismissError,
   };
