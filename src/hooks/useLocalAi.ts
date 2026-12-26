@@ -3,20 +3,28 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
   AppBootstrap,
+  AssistantModeId,
+  AttachedFile,
   ChatStreamPayload,
   ChatThreadSummary,
   DownloadProgressPayload,
   FriendlyError,
-  ListsAndNotesSnapshot,
-  SavedNote,
+  LanguageOption,
   ServerStatus,
   SidecarStatusPayload,
   StoredChatThread,
   TimerUpdatePayload,
-  TodoItem,
   ToolActivityPayload,
   UiChatMessage,
 } from "../types";
+
+export const LANGUAGE_OPTIONS: LanguageOption[] = [
+  { code: "ENG", flag: "🇺🇸", name: "English" },
+  { code: "HIN", flag: "🇮🇳", name: "Hindi" },
+  { code: "ESP", flag: "🇪🇸", name: "Spanish" },
+  { code: "FRA", flag: "🇫🇷", name: "French" },
+  { code: "DEU", flag: "🇩🇪", name: "German" },
+];
 
 interface ThreadMeta {
   id: string;
@@ -44,13 +52,13 @@ function toFriendlyError(raw: string): FriendlyError {
   if (lower.includes("storage") || lower.includes("disk write") || lower.includes("space")) {
     return {
       summary:
-        "Your computer may be low on storage space. Free up around 3 GB of disk space and try again.",
+        "Your computer appears low on storage space. Free up around 3 GB of disk space and try again.",
       detail: raw,
     };
   }
   if (lower.includes("binary missing") || lower.includes("llama-server")) {
     return {
-      summary: "The background assistant engine could not be started on this device.",
+      summary: "The local assistant engine could not be started on this device.",
       detail: raw,
     };
   }
@@ -71,6 +79,15 @@ export function useLocalAi() {
 
   const [serverStatus, setServerStatus] = useState<ServerStatus>("stopped");
   const [allowOnlineTools, setAllowOnlineTools] = useState(true);
+  const [assistantMode, setAssistantMode] = useState<AssistantModeId>("everyday");
+  const [language, setLanguage] = useState<LanguageOption>(LANGUAGE_OPTIONS[0]);
+  const [userName, setUserName] = useState<string>(() => {
+    try {
+      return localStorage.getItem("craftgpt_local_user") ?? "";
+    } catch {
+      return "";
+    }
+  });
   const [error, setError] = useState<FriendlyError | null>(null);
 
   const initialMeta = useRef<ThreadMeta>(createFreshMeta());
@@ -82,9 +99,6 @@ export function useLocalAi() {
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const messagesRef = useRef<UiChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
-
-  const [tasks, setTasks] = useState<TodoItem[]>([]);
-  const [notes, setNotes] = useState<SavedNote[]>([]);
   const [timers, setTimers] = useState<TimerUpdatePayload[]>([]);
 
   const updateMessages = useCallback(
@@ -97,13 +111,17 @@ export function useLocalAi() {
     []
   );
 
-  const refreshListsAndNotes = useCallback(async () => {
+  const saveUserProfile = useCallback((name: string) => {
+    const clean = name.trim();
+    setUserName(clean);
     try {
-      const snap = await invoke<ListsAndNotesSnapshot>("get_lists_and_notes");
-      setTasks(snap.tasks);
-      setNotes(snap.notes);
+      if (clean) {
+        localStorage.setItem("craftgpt_local_user", clean);
+      } else {
+        localStorage.removeItem("craftgpt_local_user");
+      }
     } catch {
-      // Ignore if storage not initialized yet
+      // Ignore localStorage failures
     }
   }, []);
 
@@ -224,15 +242,6 @@ export function useLocalAi() {
       }
       unlisteners.push(unChat);
 
-      const unLists = await listen("tasks-notes-updated", () => {
-        if (!disposed) void refreshListsAndNotes();
-      });
-      if (disposed) {
-        unLists();
-        return;
-      }
-      unlisteners.push(unLists);
-
       const unTimer = await listen<TimerUpdatePayload>("timer-updated", (e) => {
         if (disposed) return;
         const t = e.payload;
@@ -248,13 +257,9 @@ export function useLocalAi() {
       unlisteners.push(unTimer);
 
       try {
-        const [boot, savedThreads, listsSnap] = await Promise.all([
+        const [boot, savedThreads] = await Promise.all([
           invoke<AppBootstrap>("get_initial_state"),
           invoke<ChatThreadSummary[]>("list_chat_threads").catch(() => []),
-          invoke<ListsAndNotesSnapshot>("get_lists_and_notes").catch(() => ({
-            tasks: [],
-            notes: [],
-          })),
         ]);
         if (disposed) return;
         setModelReady(boot.model_ready);
@@ -262,8 +267,6 @@ export function useLocalAi() {
         setDownloadedBytes(boot.downloaded_bytes);
         setServerStatus(boot.server_status);
         setThreads(savedThreads);
-        setTasks(listsSnap.tasks);
-        setNotes(listsSnap.notes);
         if (boot.last_error) setError(toFriendlyError(boot.last_error));
       } catch (err) {
         if (!disposed) setError(toFriendlyError(String(err)));
@@ -277,7 +280,7 @@ export function useLocalAi() {
       disposed = true;
       unlisteners.forEach((fn) => fn());
     };
-  }, [persistSnapshot, refreshListsAndNotes, updateMessages]);
+  }, [persistSnapshot, updateMessages]);
 
   const startOrResumeDownload = useCallback(async () => {
     setError(null);
@@ -412,17 +415,31 @@ export function useLocalAi() {
   );
 
   const sendMessage = useCallback(
-    async (rawText: string) => {
+    async (rawText: string, attachedFiles: AttachedFile[] = []) => {
       const text = rawText.trim();
-      if (!text || isStreaming) return;
+      if ((!text && attachedFiles.length === 0) || isStreaming) return;
 
       setError(null);
       const currentMeta = activeThreadMetaRef.current;
-      const userMsg: UiChatMessage = {
+
+      const visiblePrompt =
+        text || `Analyze attached ${attachedFiles.length === 1 ? "file" : "files"}`;
+
+      let fullApiContent = visiblePrompt;
+      if (attachedFiles.length > 0) {
+        const fileBlocks = attachedFiles
+          .map((f) => `--- Attached File: ${f.name} ---\n${f.content}`)
+          .join("\n\n");
+        fullApiContent = `${visiblePrompt}\n\n${fileBlocks}`;
+      }
+
+      const userMsgForUi: UiChatMessage = {
         id: crypto.randomUUID(),
         role: "user",
-        content: text,
+        content: visiblePrompt,
+        attachments: attachedFiles.length > 0 ? attachedFiles.map((f) => f.name) : undefined,
       };
+
       const assistantId = crypto.randomUUID();
       const assistantPlaceholder: UiChatMessage = {
         id: assistantId,
@@ -432,16 +449,16 @@ export function useLocalAi() {
       };
 
       const priorNonEmpty = messagesRef.current.filter((m) => m.content.trim().length > 0);
-      const historyForApi = [...priorNonEmpty, userMsg].map(({ role, content }) => ({
-        role,
-        content,
-      }));
+      const historyForApi = [
+        ...priorNonEmpty.map(({ role, content }) => ({ role, content })),
+        { role: "user" as const, content: fullApiContent },
+      ];
 
       activeRequestIdRef.current = assistantId;
-      updateMessages(() => [...priorNonEmpty, userMsg, assistantPlaceholder]);
+      updateMessages(() => [...priorNonEmpty, userMsgForUi, assistantPlaceholder]);
       setIsStreaming(true);
 
-      void persistSnapshot(currentMeta, [...priorNonEmpty, userMsg]);
+      void persistSnapshot(currentMeta, [...priorNonEmpty, userMsgForUi]);
 
       try {
         await invoke("send_chat_stream", {
@@ -449,6 +466,9 @@ export function useLocalAi() {
           threadId: currentMeta.id,
           messages: historyForApi,
           allowOnlineTools,
+          responseStyle: assistantMode,
+          language: language.name,
+          userName: userName || null,
         });
       } catch (err) {
         if (activeRequestIdRef.current === assistantId) {
@@ -461,7 +481,15 @@ export function useLocalAi() {
         );
       }
     },
-    [allowOnlineTools, isStreaming, persistSnapshot, updateMessages]
+    [
+      allowOnlineTools,
+      assistantMode,
+      isStreaming,
+      language.name,
+      persistSnapshot,
+      updateMessages,
+      userName,
+    ]
   );
 
   const stopGeneration = useCallback(async () => {
@@ -474,44 +502,16 @@ export function useLocalAi() {
     }
   }, [persistSnapshot]);
 
-  // --- Drawer Manual Actions ---
-  const addTaskManual = useCallback(async (task: string, category: string) => {
-    const snap = await invoke<ListsAndNotesSnapshot>("add_user_task", { task, category });
-    setTasks(snap.tasks);
-    setNotes(snap.notes);
-  }, []);
-
-  const toggleTaskManual = useCallback(async (id: number) => {
-    const snap = await invoke<ListsAndNotesSnapshot>("toggle_user_task", { id });
-    setTasks(snap.tasks);
-  }, []);
-
-  const deleteTaskManual = useCallback(async (id: number) => {
-    const snap = await invoke<ListsAndNotesSnapshot>("delete_user_task", { id });
-    setTasks(snap.tasks);
-  }, []);
-
-  const clearCompletedTasks = useCallback(async () => {
-    const snap = await invoke<ListsAndNotesSnapshot>("clear_completed_user_tasks");
-    setTasks(snap.tasks);
-  }, []);
-
-  const addNoteManual = useCallback(async (content: string) => {
-    const snap = await invoke<ListsAndNotesSnapshot>("add_user_note", { content });
-    setNotes(snap.notes);
-  }, []);
-
-  const deleteNoteManual = useCallback(async (id: number) => {
-    const snap = await invoke<ListsAndNotesSnapshot>("delete_user_note", { id });
-    setNotes(snap.notes);
-  }, []);
-
   const dismissTimer = useCallback((id: number) => {
     setTimers((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
   const toggleOnlineTools = useCallback(() => {
     setAllowOnlineTools((prev) => !prev);
+  }, []);
+
+  const reportClientError = useCallback((summary: string, detail?: string) => {
+    setError({ summary, detail: detail ?? summary });
   }, []);
 
   const dismissError = useCallback(() => setError(null), []);
@@ -526,13 +526,17 @@ export function useLocalAi() {
     isDownloading,
     serverStatus,
     allowOnlineTools,
+    assistantMode,
+    setAssistantMode,
+    language,
+    setLanguage,
+    userName,
+    saveUserProfile,
     error,
     threads,
     activeThreadId,
     messages,
     isStreaming,
-    tasks,
-    notes,
     timers,
     startOrResumeDownload,
     pauseDownload,
@@ -543,14 +547,9 @@ export function useLocalAi() {
     deleteThread,
     sendMessage,
     stopGeneration,
-    addTaskManual,
-    toggleTaskManual,
-    deleteTaskManual,
-    clearCompletedTasks,
-    addNoteManual,
-    deleteNoteManual,
     dismissTimer,
     toggleOnlineTools,
+    reportClientError,
     dismissError,
   };
 }
