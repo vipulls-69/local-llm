@@ -5,15 +5,44 @@ import type {
   AppBootstrap,
   ChatStreamPayload,
   DownloadProgressPayload,
+  FriendlyError,
   ServerStatus,
   SidecarStatusPayload,
+  ToolActivityPayload,
   UiChatMessage,
 } from "../types";
+
+function toFriendlyError(raw: string): FriendlyError {
+  const lower = raw.toLowerCase();
+  if (lower.includes("network") || lower.includes("stalled") || lower.includes("interrupted")) {
+    return {
+      summary:
+        "Couldn't reach the download server. Check your Wi-Fi connection and click Continue — your progress is saved.",
+      detail: raw,
+    };
+  }
+  if (lower.includes("storage") || lower.includes("disk write") || lower.includes("space")) {
+    return {
+      summary:
+        "Your computer may be low on storage space. Free up around 3 GB of disk space and try again.",
+      detail: raw,
+    };
+  }
+  if (lower.includes("binary missing") || lower.includes("llama-server")) {
+    return {
+      summary: "The background assistant engine could not be started on this device.",
+      detail: raw,
+    };
+  }
+  return {
+    summary: "Something interrupted the assistant. Please try again in a moment.",
+    detail: raw,
+  };
+}
 
 export function useLocalAi() {
   const [loadingInit, setLoadingInit] = useState(true);
   const [modelReady, setModelReady] = useState(false);
-  const [displayName, setDisplayName] = useState("Gemma 4 E2B Instruct");
   const [downloadedBytes, setDownloadedBytes] = useState(0);
   const [totalBytes, setTotalBytes] = useState(0);
   const [speedBps, setSpeedBps] = useState(0);
@@ -21,8 +50,8 @@ export function useLocalAi() {
   const [isDownloading, setIsDownloading] = useState(false);
 
   const [serverStatus, setServerStatus] = useState<ServerStatus>("stopped");
-  const [port, setPort] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [allowOnlineTools, setAllowOnlineTools] = useState(true);
+  const [error, setError] = useState<FriendlyError | null>(null);
 
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
@@ -40,7 +69,7 @@ export function useLocalAi() {
         setSpeedBps(p.speed_bps);
         setDownloadStatus(p.status);
         if (p.status === "error" && p.message) {
-          setError(p.message);
+          setError(toFriendlyError(p.message));
         }
       });
       if (disposed) {
@@ -52,9 +81,8 @@ export function useLocalAi() {
       const unSidecar = await listen<SidecarStatusPayload>("sidecar-status", (e) => {
         if (disposed) return;
         setServerStatus(e.payload.status);
-        if (e.payload.port !== null) setPort(e.payload.port);
         if (e.payload.status === "error" && e.payload.message) {
-          setError(e.payload.message);
+          setError(toFriendlyError(e.payload.message));
         }
       });
       if (disposed) {
@@ -62,6 +90,27 @@ export function useLocalAi() {
         return;
       }
       unlisteners.push(unSidecar);
+
+      const unTool = await listen<ToolActivityPayload>("chat-tool-activity", (e) => {
+        if (disposed) return;
+        const { request_id, step_id, label, status } = e.payload;
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== request_id) return m;
+            const existing = m.toolSteps ?? [];
+            const found = existing.some((s) => s.stepId === step_id);
+            const nextSteps = found
+              ? existing.map((s) => (s.stepId === step_id ? { stepId: step_id, label, status } : s))
+              : [...existing, { stepId: step_id, label, status }];
+            return { ...m, toolSteps: nextSteps };
+          })
+        );
+      });
+      if (disposed) {
+        unTool();
+        return;
+      }
+      unlisteners.push(unTool);
 
       const unChat = await listen<ChatStreamPayload>("chat-stream", (e) => {
         if (disposed) return;
@@ -71,7 +120,7 @@ export function useLocalAi() {
             prev.map((m) => (m.id === request_id ? { ...m, content: m.content + delta } : m))
           );
         }
-        if (streamErr) setError(streamErr);
+        if (streamErr) setError(toFriendlyError(streamErr));
         if (done) setIsStreaming(false);
       });
       if (disposed) {
@@ -84,14 +133,12 @@ export function useLocalAi() {
         const boot = await invoke<AppBootstrap>("get_initial_state");
         if (disposed) return;
         setModelReady(boot.model_ready);
-        setDisplayName(boot.display_name);
         setTotalBytes(boot.total_bytes);
         setDownloadedBytes(boot.downloaded_bytes);
         setServerStatus(boot.server_status);
-        setPort(boot.port);
-        if (boot.last_error) setError(boot.last_error);
+        if (boot.last_error) setError(toFriendlyError(boot.last_error));
       } catch (err) {
-        if (!disposed) setError(String(err));
+        if (!disposed) setError(toFriendlyError(String(err)));
       } finally {
         if (!disposed) setLoadingInit(false);
       }
@@ -109,14 +156,13 @@ export function useLocalAi() {
     setIsDownloading(true);
     setDownloadStatus("downloading");
     try {
-      const activePort = await invoke<number>("download_model");
-      setPort(activePort);
+      await invoke("download_model");
       setServerStatus("ready");
       setModelReady(true);
     } catch (err) {
       const msg = String(err);
       if (!msg.toLowerCase().includes("paused")) {
-        setError(msg);
+        setError(toFriendlyError(msg));
       }
     } finally {
       setIsDownloading(false);
@@ -128,18 +174,17 @@ export function useLocalAi() {
     try {
       await invoke("cancel_download");
     } catch (err) {
-      setError(String(err));
+      setError(toFriendlyError(String(err)));
     }
   }, []);
 
-  const wakeServer = useCallback(async () => {
+  const reconnectAssistant = useCallback(async () => {
     setError(null);
     try {
-      const activePort = await invoke<number>("ensure_sidecar_running");
-      setPort(activePort);
+      await invoke("ensure_sidecar_running");
       setServerStatus("ready");
     } catch (err) {
-      setError(String(err));
+      setError(toFriendlyError(String(err)));
     }
   }, []);
 
@@ -159,6 +204,7 @@ export function useLocalAi() {
         id: assistantId,
         role: "assistant",
         content: "",
+        toolSteps: [],
       };
 
       const historyForApi = [...messages, userMsg].map(({ role, content }) => ({
@@ -173,17 +219,24 @@ export function useLocalAi() {
         await invoke("send_chat_stream", {
           requestId: assistantId,
           messages: historyForApi,
+          allowOnlineTools,
         });
       } catch (err) {
-        setError(String(err));
+        setError(toFriendlyError(String(err)));
         setIsStreaming(false);
-        // Remove empty assistant bubble if startup or request failed before streaming any tokens
         setMessages((prev) =>
-          prev.filter((m) => !(m.id === assistantId && m.content.length === 0))
+          prev.filter(
+            (m) =>
+              !(
+                m.id === assistantId &&
+                m.content.length === 0 &&
+                (!m.toolSteps || m.toolSteps.length === 0)
+              )
+          )
         );
       }
     },
-    [isStreaming, messages]
+    [allowOnlineTools, isStreaming, messages]
   );
 
   const stopGeneration = useCallback(async () => {
@@ -201,28 +254,32 @@ export function useLocalAi() {
     }
   }, [isStreaming]);
 
+  const toggleOnlineTools = useCallback(() => {
+    setAllowOnlineTools((prev) => !prev);
+  }, []);
+
   const dismissError = useCallback(() => setError(null), []);
 
   return {
     loadingInit,
     modelReady,
-    displayName,
     downloadedBytes,
     totalBytes,
     speedBps,
     downloadStatus,
     isDownloading,
     serverStatus,
-    port,
+    allowOnlineTools,
     error,
     messages,
     isStreaming,
     startOrResumeDownload,
     pauseDownload,
-    wakeServer,
+    reconnectAssistant,
     sendMessage,
     stopGeneration,
     clearChat,
+    toggleOnlineTools,
     dismissError,
   };
 }
