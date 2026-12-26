@@ -52,3 +52,19 @@ export interface UiChatMessage {
   content: string;
   toolSteps?: ToolStep[];
 }
+
+export interface StoredChatThread {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: UiChatMessage[];
+}
+
+export interface ChatThreadSummary {
+  id: string;
+  title: string;
+  preview: string;
+  updatedAt: number;
+  messageCount: number;
+}
