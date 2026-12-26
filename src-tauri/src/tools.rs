@@ -13,13 +13,26 @@ static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const WIKIMEDIA_USER_AGENT: &str =
-    "PersonalAssistantDesktop/0.6.0 (https://github.com/local-ai-desk/app; support@localaidesk.example)";
+    "CraftGPTDesktop/0.7.0 (https://github.com/local-ai-desk/app; support@localaidesk.example)";
 
 #[derive(Clone, Debug)]
 pub struct ResearchBlock {
-    pub topic: String,
     pub query: String,
     pub summary: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RoutedSearch {
+    pub query: String,
+    pub entity: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SearchRouterDecision {
+    needs_web_search: bool,
+    search_query: String,
+    #[serde(default)]
+    entity_name: String,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +66,7 @@ pub struct TodoItem {
     pub created_at: String,
 }
 
+#[allow(dead_code)]
 #[derive(Serialize, Clone, Debug)]
 pub struct ListsAndNotesSnapshot {
     pub tasks: Vec<TodoItem>,
@@ -67,9 +81,10 @@ pub struct TimerUpdatePayload {
     pub done: bool,
 }
 
+// ---------------- 1. GENERAL-PURPOSE SYSTEM PROMPT ----------------
+
 pub fn build_system_prompt(
     allow_online: bool,
-    active_topic: Option<&str>,
     research_blocks: &[ResearchBlock],
     response_style: Option<&str>,
     language: Option<&str>,
@@ -81,62 +96,60 @@ pub fn build_system_prompt(
     let time_now = now.format("%I:%M %p (%:z)").to_string();
 
     let style_rule = match response_style.unwrap_or("everyday") {
-        "quick" => "RESPONSE MODE (Quick): Keep answers brief, scannable, and straight to the point (2-5 short sentences or tight bullets).",
-        "detailed" => "RESPONSE MODE (Detailed): Give thorough, well-structured explanations, clear trade-offs, and practical examples.",
-        "writing" => "RESPONSE MODE (Writing & Tone): Focus on natural, polished, ready-to-send phrasing tailored to the recipient and tone.",
-        _ => "RESPONSE MODE (Everyday): Be warm, clear, practical, and balanced in length.",
+        "quick" => "RESPONSE MODE (Quick): Keep answers concise, scannable, and direct.",
+        "detailed" => {
+            "RESPONSE MODE (Detailed): Provide thorough explanations, clear structure, and relevant trade-offs."
+        }
+        "writing" => {
+            "RESPONSE MODE (Writing): Focus on natural, polished, ready-to-use phrasing matched to the user's audience and tone."
+        }
+        _ => "RESPONSE MODE (Everyday): Be warm, clear, practical, and proportional to what the user asked.",
     };
 
     let lang_rule = match language.unwrap_or("English") {
         l if !l.trim().is_empty() && !l.eq_ignore_ascii_case("English") => {
-            format!("LANGUAGE: Reply naturally in {l} unless the user explicitly asks for another language.")
+            format!("LANGUAGE: Reply naturally in {l} unless the user asks for another language.")
         }
-        _ => "LANGUAGE: Reply in clear, natural English unless the user asks to translate into another language.".to_string(),
+        _ => "LANGUAGE: Reply in natural English unless the user asks to use or translate into another language.".to_string(),
     };
 
     let person_line = match user_name {
         Some(name) if !name.trim().is_empty() => {
-            format!("The user's name is {}. Use it sparingly and naturally.", name.trim())
+            format!("The user's name is {}. Use it sparingly when natural.", name.trim())
         }
         _ => String::new(),
     };
 
-    let topic_hint = match active_topic {
-        Some(t) if !t.trim().is_empty() => format!(
-            "Current conversation subject: \"{t}\". Connect follow-ups ('it', 'that', 'make it shorter', 'what else?') directly to what was just discussed unless the user switches topics."
-        ),
-        _ => "Connect follow-up edits and pronouns seamlessly to the immediately preceding messages in this thread.".to_string(),
-    };
-
     let online_rules = if allow_online {
-        "- LIVE LOOKUPS: Call `web_search` or `get_latest_news` for factual questions about movies, games, release dates, products, or current events not already in the verified notes below. Call `get_weather` for city forecasts, `convert_currency` for exchange rates, `read_webpage` for pasted links, and `define_word` for word meanings. Never send private user drafts or attached personal files to `web_search`."
+        "- EXTERNAL FACTS & LIVE WEB: If the retrieved web context below answers the question, ground your response in those exact figures, specs, and dates. If you still need additional public information, call `web_search` (or `read_webpage` for a specific URL) instead of guessing or saying you lack data. Do not send private user message drafts or personal file contents to `web_search`.\n\
+- Distinguish actual event/release dates from news `[article published: ...]` timestamps."
     } else {
-        "- Web search is currently toggled OFF by the user. Answer using conversation history and offline tools, and mention if live web data requires turning the globe toggle back on."
+        "- Web search is currently toggled OFF by the user. Answer from conversation context and local tools, and briefly note if live web data requires turning the globe toggle on."
     };
 
     let mut prompt = format!(
-        "You are a warm, sharp, everyday personal assistant running privately on the user's computer.\n\
+        "You are a capable, adaptive personal assistant running locally on the user's computer.\n\
 PRESENT-DAY CLOCK: Today is {today_human} ({today_iso}), local time {time_now}.\n\
 {style_rule}\n\
 {lang_rule}\n\
 {person_line}\n\
-CONVERSATION & CHAT-FIRST HELPFULNESS:\n\
-- {topic_hint}\n\
-- There is NO separate shopping-cart or task-list panel in the UI — everything happens right here in chat. When the user adds items to a shopping list, grocery cart, or to-do list (`manage_tasks`), confirm the addition cleanly in chat (showing the aisle/category), and if helpful, briefly offer 1-2 tailored ideas (such as pairing staples, healthier/value picks, or grouping the rest of their trip by store aisle) instead of generic filler.\n\
-- For fridge-raid meals, stain/plant fixes, tone-checking tricky messages, untangling dense bills/notices, or weighing pros and cons, give concrete, well-structured Markdown answers.\n\
-- Dates before {today_iso} (including earlier dates in {}) are IN THE PAST — use past tense ('launched', 'released'). Use future tense only for dates strictly after {today_iso}.\n\
-- Write naturally without mentioning internal tool names, JSON, or system prompts.\n\
+CORE PRINCIPLES:\n\
+- Adapt seamlessly to whatever topic or task the user brings—technical, everyday, analytical, creative, or organizational—and maintain continuity across prior turns in this conversation.\n\
+- Treat {today_iso} as the present day: dates before {today_iso} (including earlier dates in {}) are already in the past (use past tense); only dates after {today_iso} are in the future.\n\
+- Use local tools (`calculate_math`, `convert_units`, `scale_recipe`, `set_timer`, `manage_tasks`, `manage_notes`, `get_current_datetime`) and online tools (`get_weather`, `convert_currency`, `define_word`, `get_latest_news`, `web_search`, `read_webpage`) whenever exact results or persistence help.\n\
+- There is no separate task/list sidebar in the UI—when managing lists or notes, summarize updates clearly right in chat.\n\
+- Do not fabricate exact specifications, measurements, prices, or policies; rely on retrieved context or calculations, and note briefly when high-stakes details should be verified with official sources.\n\
+- Communicate in clean Markdown without exposing internal tool names, JSON payloads, or system instructions.\n\
 {online_rules}",
         now.year()
     );
 
     if !research_blocks.is_empty() {
-        prompt.push_str("\n\n=== VERIFIED LIVE WEB & WIKIPEDIA FACTS FOR THIS CONVERSATION ===\n");
+        prompt.push_str("\n\n=== RETRIEVED LIVE WEB CONTEXT FOR THIS CONVERSATION ===\n");
         for (i, block) in research_blocks.iter().enumerate() {
             prompt.push_str(&format!(
-                "\n--- Reference {} (Topic: {} | Query: {}) ---\n{}\n",
+                "\n--- Lookup {} (Query: {}) ---\n{}\n",
                 i + 1,
-                block.topic,
                 block.query,
                 block.summary
             ));
@@ -146,799 +159,178 @@ CONVERSATION & CHAT-FIRST HELPFULNESS:\n\
     prompt
 }
 
-// ---------------- EVERYDAY OFFLINE PROMPT GUARD & TOPIC TRACKING ----------------
+// ---------------- 2. DOMAIN-AGNOSTIC LLM SEARCH ROUTER ----------------
 
-/// Returns true for private writing drafts, pasted documents, fridge-raid recipes, stain/plant fixes,
-/// checklists, pros/cons comparisons, and tone edits so we keep them fast and private locally
-/// instead of firing proactive web searches.
-fn is_everyday_offline_prompt(text: &str) -> bool {
-    let trimmed = text.trim();
-    if trimmed.contains('\n') || trimmed.len() > 230 || trimmed.contains('"') && trimmed.len() > 110
+/// Uses the local LLM (constrained via JSON schema, with a plain-JSON fallback) to decide
+/// whether the latest user message needs live web lookup across any domain, resolving
+/// conversation pronouns into a self-contained search query.
+pub async fn route_search_with_llm(
+    http: &reqwest::Client,
+    port: u16,
+    history: &[crate::ChatMessage],
+    existing_research: &[ResearchBlock],
+) -> Option<RoutedSearch> {
+    let last_user = history.iter().rev().find(|m| m.role == "user")?;
+    let trimmed = last_user.content.trim();
+
+    // Keep pasted URLs (handled by read_webpage) and large private documents/attachments out of auto-search
+    if trimmed.len() < 3
+        || trimmed.len() > 800
+        || trimmed.contains("http://")
+        || trimmed.contains("https://")
+        || trimmed.contains("--- Attached File:")
     {
-        return true;
+        return None;
     }
 
-    let lower = trimmed.to_lowercase();
-    let everyday_cues = [
-        // Kitchen & house
-        "fridge",
-        "leftover",
-        "ingredients",
-        "recipe",
-        "what can i cook",
-        "what can i make",
-        "salty soup",
-        "too salty",
-        "overly salty",
-        "dry chicken",
-        "rescue ",
-        "swap out",
-        "no oven",
-        "without an oven",
-        "grocery",
-        "shopping list",
-        "by aisle",
-        "errand",
-        "stain",
-        "fabric",
-        "bleach",
-        "laundry",
-        "drooping",
-        "yellow leaves",
-        "overwater",
-        "appliance symbol",
-        "set a timer",
-        "timer for",
-        "scale this recipe",
-        // Writing, messages & admin
-        "landlord",
-        "neighbor",
-        "service provider",
-        "my boss",
-        "polite",
-        "less defensive",
-        "more firm",
-        "firmer",
-        "concise",
-        "tone",
-        "rough draft",
-        "rewrite",
-        "rephrase",
-        "make that shorter",
-        "make it shorter",
-        "casual options",
-        "more options",
-        "plain english",
-        "plain-english",
-        "action items",
-        "billing notice",
-        "confusing",
-        "birthday note",
-        "rsvp",
-        "complaint email",
-        "packing list",
-        "packing checklist",
-        // Planning, decisions & learning
-        "pros and cons",
-        "pros/cons",
-        "side by side",
-        "buy vs",
-        "buying vs",
-        "rent vs",
-        "renting vs",
-        "checklist for",
-        "turn into a checklist",
-        "not an expert",
-        "explain this",
-        "explain like",
-        "idiom",
-        "everyday phrases",
-        "relaxed pace",
-        "packed pace",
-        "day-by-day",
-    ];
-
-    everyday_cues.iter().any(|cue| lower.contains(cue))
-}
-
-pub fn infer_active_topic(
-    messages: &[crate::ChatMessage],
-    fallback_topic: Option<&str>,
-) -> Option<String> {
-    let user_msgs: Vec<&str> = messages
+    let recent_context: String = history
         .iter()
-        .filter(|m| m.role == "user")
-        .map(|m| m.content.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|m| {
+            let excerpt = truncate_str_safe(m.content.trim(), 340);
+            format!("{}: {}", m.role.to_uppercase(), excerpt)
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
 
-    if user_msgs.is_empty() {
-        return fallback_topic.map(|s| s.to_string());
-    }
+    let already_queried = if existing_research.is_empty() {
+        "None".to_string()
+    } else {
+        existing_research
+            .iter()
+            .map(|r| format!("- {}", r.query))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
 
-    let latest = user_msgs[user_msgs.len() - 1];
-    if !is_everyday_offline_prompt(latest)
-        && !has_referential_pronoun(latest)
-        && !is_pure_continuation_phrase(latest)
+    let today = Local::now().format("%B %d, %Y").to_string();
+    let router_prompt = format!(
+        "Today is {today}. Decide whether answering the user's LATEST message requires looking up external information on the live web.\n\
+Set needs_web_search = true if the user asks about specific real-world facts, named products, specifications, measurements, nutrition/ingredients, prices, release/event dates, people, companies, places, rules, current events, or any factual detail that cannot be derived purely from reasoning or the text the user provided.\n\
+Set needs_web_search = false if the user is greeting/chatting casually, asking to write/edit/summarize/translate text they provided, doing pure math or unit/currency/weather tool calls, managing their personal notes/tasks/timers, or asking a follow-up already answered in the conversation.\n\
+If needs_web_search is true:\n\
+- search_query: write ONE concise, self-contained web search query (replace pronouns like 'it', 'that', or 'they' with the actual subject from prior turns, and include the specific attribute requested).\n\
+- entity_name: the primary named subject or title (e.g. product, work, person, or organization), or empty string if general.\n\
+If needs_web_search is false, leave search_query and entity_name empty.\n\n\
+Already searched in this conversation:\n{already_queried}\n\n\
+Recent conversation:\n{recent_context}"
+    );
+
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let schema_body = json!({
+        "messages": [{ "role": "user", "content": router_prompt }],
+        "stream": false,
+        "temperature": 0.0,
+        "max_tokens": 110,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "search_router",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "needs_web_search": { "type": "boolean" },
+                        "search_query": { "type": "string" },
+                        "entity_name": { "type": "string" }
+                    },
+                    "required": ["needs_web_search", "search_query", "entity_name"],
+                    "additionalProperties": false
+                }
+            }
+        }
+    });
+
+    let mut raw_content: Option<String> = None;
+
+    if let Ok(resp) = http
+        .post(&url)
+        .json(&schema_body)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
     {
-        if let Some(candidate) = extract_topic_phrase(latest) {
-            if has_named_entity_cue(latest)
-                || user_msgs.len() == 1
-                || !starts_with_followup_cue(latest)
+        if resp.status().is_success() {
+            if let Ok(data) = resp.json::<Value>().await {
+                raw_content = data["choices"][0]["message"]["content"]
+                    .as_str()
+                    .map(|s| s.to_string());
+            }
+        } else if resp.status() == reqwest::StatusCode::BAD_REQUEST {
+            // Fallback for llama-server builds without json_schema support
+            let fallback_body = json!({
+                "messages": [{
+                    "role": "user",
+                    "content": format!("{router_prompt}\n\nRespond ONLY with JSON: {{\"needs_web_search\": boolean, \"search_query\": \"...\", \"entity_name\": \"...\"}}")
+                }],
+                "stream": false,
+                "temperature": 0.0,
+                "max_tokens": 120
+            });
+            if let Ok(r2) = http
+                .post(&url)
+                .json(&fallback_body)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
             {
-                return Some(candidate);
+                if let Ok(d2) = r2.json::<Value>().await {
+                    raw_content = d2["choices"][0]["message"]["content"]
+                        .as_str()
+                        .map(|s| s.to_string());
+                }
             }
         }
     }
 
-    for &msg in user_msgs[..user_msgs.len() - 1].iter().rev() {
-        if is_everyday_offline_prompt(msg)
-            || has_referential_pronoun(msg)
-            || is_pure_continuation_phrase(msg)
-        {
-            continue;
-        }
-        if let Some(candidate) = extract_topic_phrase(msg) {
-            return Some(candidate);
-        }
-    }
-
-    fallback_topic.map(|s| s.to_string())
-}
-
-pub fn plan_proactive_web_query(
-    last_user_text: &str,
-    has_prior_turns: bool,
-    active_topic: Option<&str>,
-    existing_research: &[ResearchBlock],
-) -> Option<String> {
-    let trimmed = last_user_text.trim();
-    if trimmed.len() < 3 || trimmed.len() > 240 {
-        return None;
-    }
-    if is_everyday_offline_prompt(trimmed) {
-        return None;
-    }
-
-    let lower = trimmed.to_lowercase();
-    let non_web_starts = [
-        "hi",
-        "hello",
-        "hey",
-        "thanks",
-        "thank you",
-        "ok",
-        "okay",
-        "got it",
-        "cool",
-        "great",
-        "nice",
-        "good morning",
-        "good afternoon",
-        "good evening",
-        "my name is",
-        "remember ",
-        "save a note",
-        "add to my ",
-        "check my notes",
-        "show my notes",
-        "show my tasks",
-        "my todo",
-        "my to-do",
-        "my shopping",
-        "my notes",
-        "split ",
-        "calculate ",
-        "convert ",
-        "what time",
-        "what's the time",
-        "what is today's date",
-        "what day is today",
-        "weather in ",
-        "what's the weather",
-        "what is the weather",
-        "translate ",
-        "summarize what you",
-        "summarize this:",
-        "make it ",
-        "make that ",
-        "keep it ",
-        "give me ",
-        "turn that into",
-        "turn it into",
-        "fix my grammar",
-        "write an email",
-        "write a ",
-        "draft a ",
-    ];
-    if non_web_starts
-        .iter()
-        .any(|p| lower == *p || lower.starts_with(p))
-    {
-        return None;
-    }
-    if lower.contains("http://") || lower.contains("https://") {
-        return None;
-    }
-
-    let is_referential = has_prior_turns
-        && active_topic.is_some()
-        && (has_referential_pronoun(trimmed)
-            || is_pure_continuation_phrase(trimmed)
-            || (!has_named_entity_cue(trimmed) && starts_with_followup_cue(trimmed)));
-
-    if is_referential && is_pure_continuation_phrase(trimmed) {
-        let topic = active_topic?;
-        let already_cached = existing_research
-            .iter()
-            .any(|b| b.topic.eq_ignore_ascii_case(topic));
-        return if already_cached {
-            None
-        } else {
-            Some(topic.to_string())
-        };
-    }
-
-    let web_triggers = [
-        "launch",
-        "launched",
-        "release",
-        "released",
-        "premiere",
-        "premiered",
-        "debut",
-        "debuted",
-        "coming out",
-        "came out",
-        "come out",
-        "out yet",
-        "out now",
-        "out on ",
-        "delayed",
-        "announced",
-        "when does ",
-        "when did ",
-        "when was ",
-        "when is ",
-        "box office",
-        "collection",
-        "cast of",
-        "who directed",
-        "director of",
-        "starring",
-        "trailer",
-        "gameplay",
-        "gta",
-        "avengers",
-        "doomsday",
-        "doom day",
-        "ps5",
-        "xbox",
-        "nintendo",
-        "switch 2",
-        "movie",
-        "film",
-        "episode",
-        "season ",
-        "album",
-        "iphone",
-        "macbook",
-        "latest ",
-        "news",
-        "update on",
-        "current price",
-        "stock price",
-        "net worth",
-        "who won",
-        "winner",
-        "game awards",
-        "score",
-        "who is the ceo",
-        "who is the president",
-        "who is the prime minister",
-        "tell me about ",
-        "more info on ",
-        "what happened to ",
-        "what happened in ",
-        "specs of ",
-        "review of ",
-        "look up ",
-        "search for ",
-    ];
-
-    let matched_trigger = web_triggers.iter().any(|kw| lower.contains(kw));
-    let has_entity = has_named_entity_cue(trimmed);
-    let question_like = trimmed.ends_with('?')
-        || [
-            "what ", "who ", "where ", "when ", "which ", "is ", "are ", "was ", "did ", "has ",
-        ]
-        .iter()
-        .any(|q| lower.starts_with(q));
-
-    if !matched_trigger && !(question_like && (has_entity || is_referential)) {
-        return None;
-    }
-
-    let cleaned_question = strip_conversational_lead(trimmed);
-
-    if is_referential {
-        if let Some(topic) = active_topic {
-            let aspect = strip_referential_pronouns(&cleaned_question);
-            let combined = if aspect.is_empty() {
-                topic.to_string()
-            } else if aspect.to_lowercase().contains(&topic.to_lowercase()) {
-                aspect
-            } else {
-                format!("{topic} {aspect}")
-            };
-            return Some(combined);
-        }
-    }
-
-    if cleaned_question.len() >= 2 {
-        Some(cleaned_question)
-    } else {
-        None
-    }
-}
-
-pub fn contextualize_tool_query(raw_query: &str, active_topic: Option<&str>) -> String {
-    let trimmed = raw_query.trim();
-    let Some(topic) = active_topic else {
-        return trimmed.to_string();
+    let content = strip_control_channels(&raw_content?);
+    let json_slice = match (content.find('{'), content.rfind('}')) {
+        (Some(s), Some(e)) if s < e => &content[s..=e],
+        _ => content.trim(),
     };
-    if trimmed.to_lowercase().contains(&topic.to_lowercase()) {
-        return trimmed.to_string();
+
+    let decision: SearchRouterDecision = serde_json::from_str(json_slice).ok()?;
+    if !decision.needs_web_search {
+        return None;
     }
-    if has_referential_pronoun(trimmed)
-        || is_pure_continuation_phrase(trimmed)
-        || (trimmed.split_whitespace().count() <= 2 && !has_named_entity_cue(trimmed))
+
+    let clean_query = decision.search_query.trim().to_string();
+    if clean_query.len() < 2 {
+        return None;
+    }
+
+    if existing_research
+        .iter()
+        .any(|r| r.query.eq_ignore_ascii_case(&clean_query))
     {
-        let aspect = strip_referential_pronouns(trimmed);
-        if aspect.is_empty() {
-            topic.to_string()
-        } else {
-            format!("{topic} {aspect}")
-        }
-    } else {
-        trimmed.to_string()
+        return None;
     }
-}
 
-fn has_referential_pronoun(text: &str) -> bool {
-    let referentials = [
-        "it", "its", "it's", "that", "this", "these", "those", "they", "them", "their", "theirs",
-        "he", "him", "his", "she", "her", "hers", "there",
-    ];
-    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|w| !w.is_empty())
-        .any(|w| referentials.iter().any(|r| w.eq_ignore_ascii_case(r)))
-}
-
-fn starts_with_followup_cue(text: &str) -> bool {
-    let lower = text.trim().to_lowercase();
-    let cues = [
-        "and ",
-        "also ",
-        "but ",
-        "so ",
-        "what about ",
-        "how about ",
-        "what else",
-        "who else",
-        "where else",
-        "who is the ",
-        "what is the ",
-        "when is the ",
-        "when did the ",
-        "who directed",
-        "how much ",
-        "why did ",
-        "why was ",
-        "is there ",
-    ];
-    cues.iter().any(|c| lower.starts_with(c))
-}
-
-fn is_pure_continuation_phrase(text: &str) -> bool {
-    let filler = [
-        "tell",
-        "me",
-        "more",
-        "about",
-        "it",
-        "its",
-        "that",
-        "this",
-        "them",
-        "him",
-        "her",
-        "info",
-        "information",
-        "details",
-        "detail",
-        "please",
-        "can",
-        "could",
-        "you",
-        "give",
-        "share",
-        "explain",
-        "elaborate",
-        "further",
-        "on",
-        "go",
-        "continue",
-        "what",
-        "else",
-        "anything",
-        "other",
-        "things",
-        "know",
-        "some",
-    ];
-    let remaining: Vec<&str> = text
-        .split(|c: char| !c.is_alphanumeric() && c != '\'')
-        .filter(|w| !w.is_empty())
-        .filter(|w| !filler.iter().any(|f| w.eq_ignore_ascii_case(f)))
-        .collect();
-    remaining.is_empty()
-}
-
-fn has_named_entity_cue(text: &str) -> bool {
-    text.split_whitespace().enumerate().any(|(idx, w)| {
-        let clean = w.trim_matches(|c: char| !c.is_alphanumeric());
-        if clean.is_empty() {
-            return false;
-        }
-        let is_year = clean.len() == 4
-            && clean.bytes().all(|b| b.is_ascii_digit())
-            && (clean.starts_with("202") || clean.starts_with("203"));
-        let is_acronym = clean.len() >= 2
-            && clean.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2
-            && clean
-                .chars()
-                .filter(|c| c.is_ascii_alphabetic())
-                .all(|c| c.is_ascii_uppercase());
-        let is_proper_after_first = idx > 0
-            && clean
-                .chars()
-                .next()
-                .map(|c| c.is_ascii_uppercase())
-                .unwrap_or(false);
-        let has_digit_model = clean.chars().any(|c| c.is_ascii_digit()) && idx > 0;
-        is_year || is_acronym || is_proper_after_first || has_digit_model
+    let entity = decision.entity_name.trim().to_string();
+    Some(RoutedSearch {
+        query: clean_query,
+        entity: if entity.is_empty() { None } else { Some(entity) },
     })
 }
 
-fn strip_conversational_lead(text: &str) -> String {
-    let mut s = text
-        .trim()
-        .trim_matches(|c: char| matches!(c, '?' | '.' | '!'))
-        .trim()
-        .to_string();
-
-    let prefixes = [
-        "can you tell me more about ",
-        "can you tell me about ",
-        "could you tell me about ",
-        "please tell me about ",
-        "tell me more about ",
-        "tell me about ",
-        "give me more information about ",
-        "give me information about ",
-        "what can you tell me about ",
-        "can you look up ",
-        "please look up ",
-        "look up ",
-        "search for ",
-        "what about ",
-        "how about ",
-        "do you know when ",
-        "do you know ",
-    ];
-
-    for p in prefixes {
-        if s.len() >= p.len()
-            && s.is_char_boundary(p.len())
-            && s[..p.len()].eq_ignore_ascii_case(p)
-        {
-            s = s[p.len()..].trim().to_string();
+fn strip_control_channels(raw: &str) -> String {
+    let mut s = raw.to_string();
+    while let Some(start) = s.find("<|channel>") {
+        if let Some(rel_end) = s[start..].find("<channel|>") {
+            s.drain(start..start + rel_end + "<channel|>".len());
+        } else {
+            s.truncate(start);
             break;
         }
     }
     s
 }
 
-fn strip_referential_pronouns(text: &str) -> String {
-    let drop_words = [
-        "it", "its", "it's", "that", "this", "these", "those", "they", "them", "their", "he",
-        "him", "his", "she", "her", "also", "too",
-    ];
-    text.split_whitespace()
-        .map(|w| w.trim_matches(|c: char| matches!(c, '?' | '.' | '!' | ',')))
-        .filter(|w| !w.is_empty())
-        .filter(|w| !drop_words.iter().any(|d| w.eq_ignore_ascii_case(d)))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-pub fn extract_topic_phrase(raw_text: &str) -> Option<String> {
-    let stripped = strip_conversational_lead(raw_text);
-    let entity = extract_wikipedia_entity_query(&stripped);
-    let cleaned = strip_referential_pronouns(&entity);
-    let word_count = cleaned.split_whitespace().count();
-    if cleaned.len() >= 2 && (1..=8).contains(&word_count) {
-        Some(cleaned)
-    } else {
-        None
-    }
-}
-
-fn extract_wikipedia_entity_query(raw_query: &str) -> String {
-    let stopwords = [
-        "when",
-        "what",
-        "who",
-        "where",
-        "which",
-        "how",
-        "why",
-        "did",
-        "does",
-        "do",
-        "was",
-        "were",
-        "is",
-        "are",
-        "has",
-        "have",
-        "had",
-        "will",
-        "would",
-        "can",
-        "could",
-        "launch",
-        "launched",
-        "launches",
-        "launching",
-        "release",
-        "released",
-        "releases",
-        "releasing",
-        "premiere",
-        "premiered",
-        "date",
-        "time",
-        "come",
-        "came",
-        "coming",
-        "out",
-        "yet",
-        "now",
-        "already",
-        "happen",
-        "happened",
-        "tell",
-        "me",
-        "more",
-        "info",
-        "information",
-        "details",
-        "about",
-        "the",
-        "a",
-        "an",
-        "in",
-        "on",
-        "for",
-        "of",
-        "to",
-        "its",
-        "exact",
-        "official",
-        "theaters",
-        "theatres",
-        "console",
-        "consoles",
-        "latest",
-        "status",
-        "update",
-        "please",
-        "and",
-    ];
-
-    let kept: Vec<&str> = raw_query
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| matches!(c, '?' | '.' | '!' | ',' | '"' | '\'')))
-        .filter(|w| !w.is_empty())
-        .filter(|w| !stopwords.iter().any(|sw| w.eq_ignore_ascii_case(sw)))
-        .collect();
-
-    let joined = kept.join(" ");
-    if joined.len() >= 2 {
-        joined
-    } else {
-        raw_query.trim().to_string()
-    }
-}
-
-// ---------------- RUST CHRONO DATE-TENSE ANALYZER ----------------
-
-fn strip_audit_timestamps(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    let markers = [
-        "checked for updates on ",
-        "last updated on ",
-        "last modified on ",
-        "page updated on ",
-        "retrieved on ",
-        "accessed on ",
-    ];
-
-    let mut masked = input.as_bytes().to_vec();
-    for marker in markers {
-        let mut search_from = 0;
-        while let Some(rel) = lower[search_from..].find(marker) {
-            let start = search_from + rel;
-            let mask_end = (start + marker.len() + 28).min(masked.len());
-            for b in &mut masked[start..mask_end] {
-                if b.is_ascii() {
-                    *b = b' ';
-                }
-            }
-            search_from = mask_end;
-        }
-    }
-    String::from_utf8_lossy(&masked).into_owned()
-}
-
-fn extract_and_annotate_dates(raw_fact_text: &str) -> Vec<String> {
-    let cleaned_text = strip_audit_timestamps(raw_fact_text);
-    let today = Local::now().date_naive();
-    let tokens: Vec<&str> = cleaned_text
-        .split(|c: char| {
-            c.is_whitespace()
-                || matches!(c, ',' | ';' | '|' | '(' | ')' | '[' | ']' | '"' | '\'' | '/')
-        })
-        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
-        .filter(|w| !w.is_empty())
-        .collect();
-
-    let mut exact_dates = BTreeSet::new();
-    let mut month_years = BTreeSet::new();
-
-    for &tok in &tokens {
-        if tok.len() == 10 && tok.as_bytes()[4] == b'-' && tok.as_bytes()[7] == b'-' {
-            if let Ok(d) = NaiveDate::parse_from_str(tok, "%Y-%m-%d") {
-                if (today.year() - 4..=today.year() + 5).contains(&d.year()) {
-                    exact_dates.insert(d);
-                }
-            }
-        }
-    }
-
-    for w in tokens.windows(3) {
-        if let (Some(m), Some(d), Some(y)) = (
-            parse_month_name(w[0]),
-            parse_day_number(w[1]),
-            parse_year_number(w[2]),
-        ) {
-            if let Some(date) = NaiveDate::from_ymd_opt(y, m, d) {
-                if (today.year() - 4..=today.year() + 5).contains(&date.year()) {
-                    exact_dates.insert(date);
-                }
-            }
-        } else if let (Some(d), Some(m), Some(y)) = (
-            parse_day_number(w[0]),
-            parse_month_name(w[1]),
-            parse_year_number(w[2]),
-        ) {
-            if let Some(date) = NaiveDate::from_ymd_opt(y, m, d) {
-                if (today.year() - 4..=today.year() + 5).contains(&date.year()) {
-                    exact_dates.insert(date);
-                }
-            }
-        }
-    }
-
-    for w in tokens.windows(2) {
-        if let (Some(m), Some(y)) = (parse_month_name(w[0]), parse_year_number(w[1])) {
-            if (today.year() - 3..=today.year() + 5).contains(&y) {
-                month_years.insert((y, m));
-            }
-        }
-    }
-
-    let mut notes = Vec::new();
-    let today_iso = today.format("%Y-%m-%d").to_string();
-
-    for date in exact_dates.iter().rev().take(6) {
-        let diff = date.signed_duration_since(today).num_days();
-        let human = date.format("%B %d, %Y").to_string();
-        let iso = date.format("%Y-%m-%d").to_string();
-
-        if diff < 0 {
-            notes.push(format!(
-                "- {human} ({iso}): IN THE PAST ({} days ago, before {today_iso}) -> use past tense ('launched', 'released', 'premiered').",
-                -diff
-            ));
-        } else if diff == 0 {
-            notes.push(format!(
-                "- {human} ({iso}): TODAY ({today_iso}) -> use present tense."
-            ));
-        } else {
-            notes.push(format!(
-                "- {human} ({iso}): IN THE FUTURE (in {diff} days, after {today_iso}) -> use future tense."
-            ));
-        }
-    }
-
-    for (y, m) in month_years.into_iter().rev().take(3) {
-        if exact_dates.iter().any(|d| d.year() == y && d.month() == m) {
-            continue;
-        }
-        if let Some(first_of_month) = NaiveDate::from_ymd_opt(y, m, 1) {
-            let label = first_of_month.format("%B %Y").to_string();
-            if (y, m) < (today.year(), today.month()) {
-                notes.push(format!("- {label}: PAST MONTH -> use past tense."));
-            } else if (y, m) > (today.year(), today.month()) {
-                notes.push(format!("- {label}: FUTURE MONTH -> use future tense."));
-            }
-        }
-    }
-
-    notes
-}
-
-fn parse_month_name(token: &str) -> Option<u32> {
-    match token.to_ascii_lowercase().as_str() {
-        "jan" | "january" => Some(1),
-        "feb" | "february" => Some(2),
-        "mar" | "march" => Some(3),
-        "apr" | "april" => Some(4),
-        "may" => Some(5),
-        "jun" | "june" => Some(6),
-        "jul" | "july" => Some(7),
-        "aug" | "august" => Some(8),
-        "sep" | "sept" | "september" => Some(9),
-        "oct" | "october" => Some(10),
-        "nov" | "november" => Some(11),
-        "dec" | "december" => Some(12),
-        _ => None,
-    }
-}
-
-fn parse_day_number(token: &str) -> Option<u32> {
-    let lower = token.to_ascii_lowercase();
-    let digits = lower
-        .strip_suffix("st")
-        .or_else(|| lower.strip_suffix("nd"))
-        .or_else(|| lower.strip_suffix("rd"))
-        .or_else(|| lower.strip_suffix("th"))
-        .unwrap_or(&lower);
-    let d: u32 = digits.parse().ok()?;
-    if (1..=31).contains(&d) {
-        Some(d)
-    } else {
-        None
-    }
-}
-
-fn parse_year_number(token: &str) -> Option<i32> {
-    if token.len() == 4 && token.bytes().all(|b| b.is_ascii_digit()) {
-        let y: i32 = token.parse().ok()?;
-        if (1990..=2040).contains(&y) {
-            Some(y)
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-// ---------------- TOOL SCHEMAS & LABELS ----------------
+// ---------------- 3. TOOL SCHEMAS & UI LABELS ----------------
 
 pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
     let mut tools = vec![
@@ -946,7 +338,7 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "get_current_datetime",
-                "description": "Get the user's current local date, day of week, local time, and timezone.",
+                "description": "Get the user's current local date, day of week, local time, UTC timestamp, and timezone.",
                 "parameters": { "type": "object", "properties": {}, "required": [] }
             }
         }),
@@ -954,11 +346,11 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "calculate_math",
-                "description": "Accurately evaluate math expressions: +, -, *, /, ^, parentheses, percentages (18% * 148.50), sqrt(), round(), floor(), ceil(), abs().",
+                "description": "Accurately evaluate mathematical expressions: +, -, *, /, ^, parentheses, percentages, pi, e, sqrt(), round(), floor(), ceil(), abs().",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "expression": { "type": "string", "description": "Math expression, e.g. '(148.50 * 1.18) / 4'" }
+                        "expression": { "type": "string", "description": "Mathematical expression to evaluate" }
                     },
                     "required": ["expression"]
                 }
@@ -968,13 +360,13 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "convert_units",
-                "description": "Convert kitchen, household, or travel measurements offline: length (km, m, cm, mm, mi, ft, in), weight (kg, g, lb, oz), temperature (c, f, k), cooking volume (l, ml, gal, cup, tbsp, tsp, fl_oz), and speed (kmh, mph).",
+                "description": "Convert physical or digital measurements offline across length, mass/weight, temperature, volume, speed, area, data size, and time.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "value": { "type": "number" },
-                        "from_unit": { "type": "string" },
-                        "to_unit": { "type": "string" }
+                        "from_unit": { "type": "string", "description": "Source unit (e.g. km, mi, kg, lb, c, f, cup, ml, sqft, sqm, gb, mb, min, hr)" },
+                        "to_unit": { "type": "string", "description": "Target unit in the same category" }
                     },
                     "required": ["value", "from_unit", "to_unit"]
                 }
@@ -984,16 +376,16 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "scale_recipe",
-                "description": "Accurately scale recipe ingredient amounts (including fractions like '1 1/2 cups' or '3/4 tsp') from original servings to target servings.",
+                "description": "Scale a list of quantified items or ingredients (including fractions like '1 1/2' or '3/4') proportionally from one batch/serving count to another.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "from_servings": { "type": "number", "description": "Original number of servings, e.g. 4" },
-                        "to_servings": { "type": "number", "description": "Desired number of servings, e.g. 2 or 6" },
+                        "from_servings": { "type": "number", "description": "Original quantity/servings" },
+                        "to_servings": { "type": "number", "description": "Target quantity/servings" },
                         "ingredients": {
                             "type": "array",
                             "items": { "type": "string" },
-                            "description": "Ingredient lines, e.g. ['1 1/2 cups rice', '3/4 tsp salt', '2 cloves garlic']"
+                            "description": "Lines starting with numeric or fractional quantities"
                         }
                     },
                     "required": ["from_servings", "to_servings", "ingredients"]
@@ -1004,12 +396,12 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "set_timer",
-                "description": "Start a live countdown timer in the app header for cooking, simmering, baking, tea, or soaking a stain.",
+                "description": "Start a live countdown timer in the app top bar for any task.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "minutes": { "type": "number", "description": "Duration in minutes (supports decimals like 0.5 for 30 seconds)" },
-                        "label": { "type": "string", "description": "Short label, e.g. 'Simmer rice' or 'Cold-water stain soak'" }
+                        "label": { "type": "string", "description": "Short descriptive timer label" }
                     },
                     "required": ["minutes"]
                 }
@@ -1019,16 +411,16 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "manage_tasks",
-                "description": "Save, view, check off, or delete items in the user's grocery list, errands, packing list, or event/moving checklist. Pass multiple items together in `items` grouped by store aisle ('Produce', 'Dairy & Eggs', 'Protein & Legumes', 'Pantry & Spices', 'Bakery & Frozen', 'Household & Errands', 'Packing & Travel').",
+                "description": "Add, list, complete, or delete items in the user's persistent local checklist (to-dos, shopping, packing, project steps, or errands). Choose clear `category` group names suited to the user's items.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["add", "list", "complete", "delete"] },
-                        "task": { "type": "string", "description": "Single item text, or keyword/ID when completing or deleting" },
-                        "category": { "type": "string", "description": "Store aisle or checklist section" },
+                        "task": { "type": "string", "description": "Single item text, or matching keyword/ID when completing or deleting" },
+                        "category": { "type": "string", "description": "Logical group or section name chosen for the item(s)" },
                         "items": {
                             "type": "array",
-                            "description": "Batch of items to add at once with aisle/category tags",
+                            "description": "Optional batch of multiple items to add at once",
                             "items": {
                                 "type": "object",
                                 "properties": {
@@ -1047,12 +439,12 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "manage_notes",
-                "description": "Save, list, or delete personal notes and reminders stored privately on this computer.",
+                "description": "Save, list, or delete persistent personal notes and facts stored privately on the user's computer.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["save", "list", "delete"] },
-                        "content": { "type": "string" }
+                        "content": { "type": "string", "description": "Note text to save, or optional keyword filter for list/delete" }
                     },
                     "required": ["action"]
                 }
@@ -1064,28 +456,13 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
         tools.push(json!({
             "type": "function",
             "function": {
-                "name": "get_weather",
-                "description": "Get live current weather plus a multi-day daily forecast (1 to 7 days of highs, lows, and rain probability) — ideal for daily plans or weather-tailored packing lists.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "city": { "type": "string", "description": "City or destination name" },
-                        "days": { "type": "integer", "description": "Number of forecast days (1 to 7, default 3)" }
-                    },
-                    "required": ["city"]
-                }
-            }
-        }));
-
-        tools.push(json!({
-            "type": "function",
-            "function": {
                 "name": "web_search",
-                "description": "Search live web engines, Wikipedia Infoboxes, and news for public factual topics. Do not use for private user emails or message drafts.",
+                "description": "Search live web engines, structured webpage data, Wikipedia, and recent headlines for any public factual query. Always pass a self-contained query with full entity names rather than pronouns.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Self-contained public search query" }
+                        "query": { "type": "string", "description": "Self-contained search query" },
+                        "entity": { "type": "string", "description": "Optional primary entity or title name" }
                     },
                     "required": ["query"]
                 }
@@ -1096,7 +473,7 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "get_latest_news",
-                "description": "Fetch live recent news headlines and publication dates on any topic.",
+                "description": "Fetch live recent news headlines and publication dates for any topic, region, or industry.",
                 "parameters": {
                     "type": "object",
                     "properties": { "topic": { "type": "string" } },
@@ -1109,10 +486,13 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_webpage",
-                "description": "Open and read a specific http:// or https:// URL pasted by the user.",
+                "description": "Fetch and extract structured text and tables from a specific http:// or https:// URL.",
                 "parameters": {
                     "type": "object",
-                    "properties": { "url": { "type": "string" } },
+                    "properties": {
+                        "url": { "type": "string" },
+                        "focus": { "type": "string", "description": "Optional keywords to focus extraction on long pages" }
+                    },
                     "required": ["url"]
                 }
             }
@@ -1121,8 +501,24 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
         tools.push(json!({
             "type": "function",
             "function": {
+                "name": "get_weather",
+                "description": "Get live current weather conditions plus a 1-to-7-day daily forecast for any city or location.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": { "type": "string" },
+                        "days": { "type": "integer", "description": "Forecast days (1 to 7, default 3)" }
+                    },
+                    "required": ["city"]
+                }
+            }
+        }));
+
+        tools.push(json!({
+            "type": "function",
+            "function": {
                 "name": "convert_currency",
-                "description": "Convert money between world currencies using live exchange rates (USD, INR, EUR, GBP, JPY, CAD, AUD).",
+                "description": "Convert money between world currencies using live reference exchange rates (3-letter ISO 4217 codes).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1139,7 +535,7 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "define_word",
-                "description": "Look up dictionary definitions, pronunciation, examples, and synonyms for an English word.",
+                "description": "Look up dictionary definitions, pronunciation, examples, and synonyms for a word.",
                 "parameters": {
                     "type": "object",
                     "properties": { "word": { "type": "string" } },
@@ -1195,9 +591,9 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
         }
         "scale_recipe" => {
             if done {
-                "Scaled recipe portions".into()
+                "Scaled quantities".into()
             } else {
-                "Scaling recipe portions...".into()
+                "Scaling quantities...".into()
             }
         }
         "set_timer" => {
@@ -1219,7 +615,7 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
         "manage_tasks" => match args["action"].as_str().unwrap_or("list") {
             "add" => {
                 if done {
-                    "Added to your shopping & task list".into()
+                    "Added to your saved list".into()
                 } else {
                     "Updating your list...".into()
                 }
@@ -1261,7 +657,7 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
             }
         }
         "get_weather" => {
-            let city = args["city"].as_str().unwrap_or("destination").trim();
+            let city = args["city"].as_str().unwrap_or("location").trim();
             if done {
                 format!("Checked weather forecast for {city}")
             } else {
@@ -1299,7 +695,6 @@ pub async fn execute_tool(
     http: &reqwest::Client,
     name: &str,
     args: &Value,
-    active_topic: Option<&str>,
 ) -> String {
     match name {
         "get_current_datetime" => run_datetime(),
@@ -1313,7 +708,7 @@ pub async fn execute_tool(
             let to = args["to_unit"].as_str().unwrap_or("");
             run_unit_conversion(val, from, to)
         }
-        "scale_recipe" => run_scale_recipe(args),
+        "scale_recipe" => run_scale_quantities(args),
         "set_timer" => run_set_timer(app, args),
         "manage_tasks" => run_tasks(app, args).await,
         "manage_notes" => {
@@ -1322,18 +717,24 @@ pub async fn execute_tool(
             run_notes(app, action, content).await
         }
         "web_search" | "search_reference" => {
-            let raw_q = args["query"].as_str().unwrap_or("");
-            let resolved_q = contextualize_tool_query(raw_q, active_topic);
-            run_web_search(http, &resolved_q).await
+            let query = args["query"].as_str().unwrap_or("");
+            let entity = args["entity"]
+                .as_str()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            run_web_search(http, query, entity).await
         }
         "get_latest_news" => {
-            let raw_t = args["topic"].as_str().unwrap_or("");
-            let resolved_t = contextualize_tool_query(raw_t, active_topic);
-            run_latest_news(http, &resolved_t).await
+            let topic = args["topic"].as_str().unwrap_or("");
+            run_latest_news(http, topic).await
         }
         "read_webpage" => {
             let url = args["url"].as_str().unwrap_or("");
-            run_read_webpage(http, url).await
+            let focus = args["focus"]
+                .as_str()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            run_read_webpage(http, url, focus).await
         }
         "convert_currency" => {
             let amount = args["amount"]
@@ -1357,623 +758,74 @@ pub async fn execute_tool(
     }
 }
 
-// ---------------- NEW HOUSEHOLD TOOLS: RECIPE SCALER & LIVE COUNTDOWN TIMER ----------------
+// ---------------- 4. DOMAIN-AGNOSTIC LIVE WEB SEARCH + JSON-LD + TABLE EXTRACTION ----------------
 
-fn run_scale_recipe(args: &Value) -> String {
-    let from = args["from_servings"]
-        .as_f64()
-        .or_else(|| args["from_servings"].as_str().and_then(|s| s.parse().ok()))
-        .unwrap_or(1.0);
-    let to = args["to_servings"]
-        .as_f64()
-        .or_else(|| args["to_servings"].as_str().and_then(|s| s.parse().ok()))
-        .unwrap_or(1.0);
-
-    if from <= 0.0 || to <= 0.0 {
-        return json!({ "error": "Servings must be greater than zero." }).to_string();
-    }
-
-    let ratio = to / from;
-    let mut scaled_lines = Vec::new();
-
-    if let Some(arr) = args["ingredients"].as_array() {
-        for item in arr {
-            if let Some(line) = item.as_str() {
-                scaled_lines.push(scale_single_ingredient_line(line, ratio));
-            }
-        }
-    }
-
-    json!({
-        "original_servings": from,
-        "target_servings": to,
-        "scale_factor": format!("{ratio:.2}"),
-        "scaled_ingredients": scaled_lines
-    })
-    .to_string()
-}
-
-fn scale_single_ingredient_line(raw_line: &str, ratio: f64) -> String {
-    let normalized = raw_line
-        .trim()
-        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•'))
-        .trim()
-        .replace('½', " 1/2")
-        .replace('¼', " 1/4")
-        .replace('¾', " 3/4")
-        .replace('⅓', " 1/3")
-        .replace('⅔', " 2/3")
-        .replace('⅛', " 1/8");
-
-    let tokens: Vec<&str> = normalized.split_whitespace().collect();
-    if tokens.is_empty() {
-        return String::new();
-    }
-
-    if let Some((qty, consumed)) = parse_leading_quantity(&tokens) {
-        let scaled = qty * ratio;
-        let pretty_qty = format_kitchen_quantity(scaled);
-        let remainder = tokens[consumed..].join(" ");
-        if remainder.is_empty() {
-            pretty_qty
-        } else {
-            format!("{pretty_qty} {remainder}")
-        }
-    } else {
-        normalized
-    }
-}
-
-fn parse_leading_quantity(tokens: &[&str]) -> Option<(f64, usize)> {
-    let first = parse_number_or_fraction(tokens[0])?;
-    if tokens.len() >= 2 && tokens[1].contains('/') {
-        if let Some(frac) = parse_number_or_fraction(tokens[1]) {
-            return Some((first + frac, 2));
-        }
-    }
-    Some((first, 1))
-}
-
-fn parse_number_or_fraction(tok: &str) -> Option<f64> {
-    if let Some((num_s, den_s)) = tok.split_once('/') {
-        let n: f64 = num_s.parse().ok()?;
-        let d: f64 = den_s.parse().ok()?;
-        if d > 0.0 {
-            return Some(n / d);
-        }
-        return None;
-    }
-    tok.parse::<f64>().ok()
-}
-
-fn format_kitchen_quantity(val: f64) -> String {
-    if val <= 0.0 {
-        return "0".into();
-    }
-    let whole = val.floor() as i64;
-    let frac = val - (whole as f64);
-
-    let common_fracs = [
-        (0.0, ""),
-        (0.125, "1/8"),
-        (0.25, "1/4"),
-        (1.0 / 3.0, "1/3"),
-        (0.5, "1/2"),
-        (2.0 / 3.0, "2/3"),
-        (0.75, "3/4"),
-        (1.0, "CARRY"),
-    ];
-
-    for (target, label) in common_fracs {
-        if (frac - target).abs() <= 0.035 {
-            if label == "CARRY" {
-                return format!("{}", whole + 1);
-            }
-            if label.is_empty() {
-                return format!("{whole}");
-            }
-            if whole == 0 {
-                return label.to_string();
-            }
-            return format!("{whole} {label}");
-        }
-    }
-
-    format!("{val:.2}")
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
-}
-
-fn run_set_timer(app: &AppHandle, args: &Value) -> String {
-    let minutes = args["minutes"]
-        .as_f64()
-        .or_else(|| args["minutes"].as_str().and_then(|s| s.parse().ok()))
-        .unwrap_or(0.0);
-
-    let total_secs = (minutes * 60.0).round() as u64;
-    if total_secs == 0 || total_secs > 14_400 {
-        return json!({
-            "error": "Timer duration must be between 5 seconds and 240 minutes (4 hours)."
-        })
-        .to_string();
-    }
-
-    let label = args["label"]
-        .as_str()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Kitchen / Household Timer")
-        .to_string();
-
-    let id = NEXT_TIMER_ID.fetch_add(1, Ordering::SeqCst);
-    let handle = app.clone();
-    let label_for_task = label.clone();
-
-    let _ = app.emit(
-        "timer-updated",
-        TimerUpdatePayload {
-            id,
-            label: label.clone(),
-            remaining_secs: total_secs,
-            done: false,
-        },
-    );
-
-    tauri::async_runtime::spawn(async move {
-        let mut rem = total_secs;
-        while rem > 0 {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            rem -= 1;
-            let _ = handle.emit(
-                "timer-updated",
-                TimerUpdatePayload {
-                    id,
-                    label: label_for_task.clone(),
-                    remaining_secs: rem,
-                    done: rem == 0,
-                },
-            );
-        }
-    });
-
-    json!({
-        "status": "started",
-        "timer_id": id,
-        "label": label,
-        "duration_seconds": total_secs
-    })
-    .to_string()
-}
-
-// ---------------- AISLE-GROUPED CHECKLISTS & NOTES (CHAT + UI DRAWER SYNC) ----------------
-
-fn tasks_file_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let base = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| format!("Cannot access app data folder: {e}"))?;
-    Ok(base.join("assistant_tasks.json"))
-}
-
-fn notes_file_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let base = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| format!("Cannot access app data folder: {e}"))?;
-    Ok(base.join("assistant_notes.json"))
-}
-
-fn infer_aisle_or_category(task_text: &str, raw_category: &str) -> String {
-    let clean_cat = raw_category.trim();
-    if !clean_cat.is_empty() && !clean_cat.eq_ignore_ascii_case("general") {
-        let lower_cat = clean_cat.to_lowercase();
-        return match lower_cat.as_str() {
-            "produce" | "fruits" | "vegetables" | "veggies" => "Produce".into(),
-            "dairy" | "dairy & eggs" | "eggs" => "Dairy & Eggs".into(),
-            "meat" | "protein" | "seafood" | "protein & legumes" => "Protein & Legumes".into(),
-            "pantry" | "dry goods" | "spices" | "canned" => "Pantry & Spices".into(),
-            "bakery" | "frozen" | "bakery & frozen" => "Bakery & Frozen".into(),
-            "household" | "cleaning" | "errands" => "Household & Errands".into(),
-            "packing" | "travel" => "Packing & Travel".into(),
-            "shopping" | "groceries" => infer_aisle_from_item_words(task_text),
-            _ => {
-                let mut chars = clean_cat.chars();
-                match chars.next() {
-                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                    None => "General & Errands".into(),
-                }
-            }
-        };
-    }
-
-    infer_aisle_from_item_words(task_text)
-}
-
-fn infer_aisle_from_item_words(task_text: &str) -> String {
-    let lower = task_text.to_lowercase();
-    let produce = [
-        "pepper", "onion", "garlic", "tomato", "spinach", "lettuce", "cilantro", "coriander",
-        "ginger", "lemon", "lime", "apple", "banana", "berry", "berries", "potato", "carrot",
-        "broccoli", "cucumber", "avocado", "mushroom", "herb",
-    ];
-    if produce.iter().any(|w| lower.contains(w)) {
-        return "Produce".into();
-    }
-
-    let dairy = [
-        "milk", "egg", "cheese", "yogurt", "curd", "butter", "cream", "paneer", "ghee",
-    ];
-    if dairy.iter().any(|w| lower.contains(w)) {
-        return "Dairy & Eggs".into();
-    }
-
-    let protein = [
-        "chicken", "turkey", "beef", "fish", "salmon", "shrimp", "tofu", "chickpea", "lentil",
-        "dal", "beans", "kidney bean", "black bean",
-    ];
-    if protein.iter().any(|w| lower.contains(w)) {
-        return "Protein & Legumes".into();
-    }
-
-    let pantry = [
-        "rice", "pasta", "noodle", "flour", "oil", "olive oil", "vinegar", "soy sauce", "sauce",
-        "spice", "cumin", "turmeric", "paprika", "salt", "sugar", "honey", "oat", "almond",
-        "walnut", "peanut", "coffee", "tea", "broth", "stock", "canned",
-    ];
-    if pantry.iter().any(|w| lower.contains(w)) {
-        return "Pantry & Spices".into();
-    }
-
-    let bakery_frozen = ["bread", "loaf", "tortilla", "wrap", "bun", "frozen", "peas", "ice cream"];
-    if bakery_frozen.iter().any(|w| lower.contains(w)) {
-        return "Bakery & Frozen".into();
-    }
-
-    let packing = ["passport", "charger", "adapter", "jacket", "umbrella", "sunscreen", "toiletries"];
-    if packing.iter().any(|w| lower.contains(w)) {
-        return "Packing & Travel".into();
-    }
-
-    "General & Errands".into()
-}
-
-async fn load_tasks_vec(app: &AppHandle) -> Result<(PathBuf, Vec<TodoItem>), String> {
-    let path = tasks_file_path(app)?;
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent).await;
-    }
-    let items: Vec<TodoItem> = if let Ok(raw) = fs::read_to_string(&path).await {
-        serde_json::from_str(&raw).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    Ok((path, items))
-}
-
-async fn save_tasks_vec(app: &AppHandle, path: &PathBuf, items: &[TodoItem]) -> Result<(), String> {
-    let serialized = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
-    fs::write(path, serialized).await.map_err(|e| e.to_string())?;
-    let _ = app.emit("tasks-notes-updated", true);
-    Ok(())
-}
-
-async fn load_notes_vec(app: &AppHandle) -> Result<(PathBuf, Vec<SavedNote>), String> {
-    let path = notes_file_path(app)?;
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent).await;
-    }
-    let notes: Vec<SavedNote> = if let Ok(raw) = fs::read_to_string(&path).await {
-        serde_json::from_str(&raw).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    Ok((path, notes))
-}
-
-async fn save_notes_vec(app: &AppHandle, path: &PathBuf, notes: &[SavedNote]) -> Result<(), String> {
-    let serialized = serde_json::to_string_pretty(notes).map_err(|e| e.to_string())?;
-    fs::write(path, serialized).await.map_err(|e| e.to_string())?;
-    let _ = app.emit("tasks-notes-updated", true);
-    Ok(())
-}
-
-async fn run_tasks(app: &AppHandle, args: &Value) -> String {
-    let Ok((path, mut items)) = load_tasks_vec(app).await else {
-        return json!({ "error": "Could not access local tasks storage." }).to_string();
-    };
-
-    let action = args["action"].as_str().unwrap_or("list");
-    let single_task = args["task"].as_str().unwrap_or("").trim();
-    let default_cat = args["category"].as_str().unwrap_or("");
-
-    match action {
-        "add" => {
-            let mut batch: Vec<(String, String)> = Vec::new();
-
-            if let Some(arr) = args["items"].as_array() {
-                for entry in arr {
-                    if let Some(s) = entry.as_str() {
-                        let clean = s.trim();
-                        if !clean.is_empty() {
-                            batch.push((clean.to_string(), default_cat.to_string()));
-                        }
-                    } else if let Some(t) = entry["task"].as_str() {
-                        let clean = t.trim();
-                        let cat = entry["category"].as_str().unwrap_or(default_cat);
-                        if !clean.is_empty() {
-                            batch.push((clean.to_string(), cat.to_string()));
-                        }
-                    }
-                }
-            }
-
-            if !single_task.is_empty() {
-                for line in single_task.lines() {
-                    let clean = line
-                        .trim()
-                        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•'))
-                        .trim();
-                    if !clean.is_empty() {
-                        batch.push((clean.to_string(), default_cat.to_string()));
-                    }
-                }
-            }
-
-            if batch.is_empty() {
-                return json!({ "error": "Provide `task` or `items` to add." }).to_string();
-            }
-
-            let mut next_id = items.iter().map(|t| t.id).max().unwrap_or(0) + 1;
-            let now_str = Local::now().format("%Y-%m-%d %I:%M %p").to_string();
-            let mut added = Vec::new();
-
-            for (raw_task, raw_cat) in batch {
-                let already_open = items
-                    .iter()
-                    .any(|existing| !existing.completed && existing.task.eq_ignore_ascii_case(&raw_task));
-                if already_open {
-                    continue;
-                }
-                let category = infer_aisle_or_category(&raw_task, &raw_cat);
-                let item = TodoItem {
-                    id: next_id,
-                    task: raw_task,
-                    category,
-                    completed: false,
-                    created_at: now_str.clone(),
-                };
-                next_id += 1;
-                items.push(item.clone());
-                added.push(item);
-            }
-
-            let _ = save_tasks_vec(app, &path, &items).await;
-            json!({
-                "status": "added",
-                "added_count": added.len(),
-                "added_items": added
-            })
-            .to_string()
-        }
-        "complete" => {
-            let needle = single_task.to_lowercase();
-            let mut matched = 0usize;
-            for item in &mut items {
-                if !item.completed
-                    && (item.id.to_string() == needle
-                        || (!needle.is_empty() && item.task.to_lowercase().contains(&needle)))
-                {
-                    item.completed = true;
-                    matched += 1;
-                }
-            }
-            let _ = save_tasks_vec(app, &path, &items).await;
-            json!({ "status": "completed", "updated_count": matched }).to_string()
-        }
-        "delete" => {
-            let before = items.len();
-            let needle = single_task.to_lowercase();
-            items.retain(|t| {
-                t.id.to_string() != needle
-                    && (needle.is_empty() || !t.task.to_lowercase().contains(&needle))
-            });
-            let removed = before.saturating_sub(items.len());
-            let _ = save_tasks_vec(app, &path, &items).await;
-            json!({ "status": "deleted", "removed_count": removed }).to_string()
-        }
-        _ => {
-            let pending: Vec<&TodoItem> = items.iter().filter(|t| !t.completed).collect();
-            let completed: Vec<&TodoItem> = items.iter().filter(|t| t.completed).collect();
-            json!({
-                "pending_count": pending.len(),
-                "pending_tasks": pending,
-                "completed_tasks": completed
-            })
-            .to_string()
-        }
-    }
-}
-
-async fn run_notes(app: &AppHandle, action: &str, content: &str) -> String {
-    let Ok((path, mut notes)) = load_notes_vec(app).await else {
-        return json!({ "error": "Could not access local notes storage." }).to_string();
-    };
-    let trimmed = content.trim();
-
-    match action {
-        "save" => {
-            if trimmed.is_empty() {
-                return json!({ "error": "Note content cannot be empty." }).to_string();
-            }
-            let next_id = notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
-            let note = SavedNote {
-                id: next_id,
-                content: trimmed.to_string(),
-                saved_at: Local::now().format("%Y-%m-%d %I:%M %p").to_string(),
-            };
-            notes.push(note.clone());
-            let _ = save_notes_vec(app, &path, &notes).await;
-            json!({ "status": "saved", "note": note }).to_string()
-        }
-        "delete" => {
-            let before = notes.len();
-            let needle = trimmed.to_lowercase();
-            notes.retain(|n| {
-                !n.content.to_lowercase().contains(&needle) && n.id.to_string() != needle
-            });
-            let removed = before.saturating_sub(notes.len());
-            let _ = save_notes_vec(app, &path, &notes).await;
-            json!({ "status": "deleted", "removed_count": removed }).to_string()
-        }
-        _ => {
-            let needle = trimmed.to_lowercase();
-            let filtered: Vec<&SavedNote> = notes
-                .iter()
-                .filter(|n| needle.is_empty() || n.content.to_lowercase().contains(&needle))
-                .collect();
-            json!({ "count": filtered.len(), "notes": filtered }).to_string()
-        }
-    }
-}
-
-// --- Direct Helpers for the React Slide-Out Lists & Notes Drawer ---
-
-pub async fn get_lists_and_notes_snapshot(app: &AppHandle) -> Result<ListsAndNotesSnapshot, String> {
-    let (_, tasks) = load_tasks_vec(app).await?;
-    let (_, mut notes) = load_notes_vec(app).await?;
-    notes.reverse();
-    Ok(ListsAndNotesSnapshot { tasks, notes })
-}
-
-pub async fn ui_add_task(
-    app: &AppHandle,
-    task: &str,
-    category: &str,
-) -> Result<ListsAndNotesSnapshot, String> {
-    let trimmed = task.trim();
-    if trimmed.is_empty() {
-        return get_lists_and_notes_snapshot(app).await;
-    }
-    let (path, mut items) = load_tasks_vec(app).await?;
-    let next_id = items.iter().map(|t| t.id).max().unwrap_or(0) + 1;
-    items.push(TodoItem {
-        id: next_id,
-        task: trimmed.to_string(),
-        category: infer_aisle_or_category(trimmed, category),
-        completed: false,
-        created_at: Local::now().format("%Y-%m-%d %I:%M %p").to_string(),
-    });
-    save_tasks_vec(app, &path, &items).await?;
-    get_lists_and_notes_snapshot(app).await
-}
-
-pub async fn ui_toggle_task(app: &AppHandle, id: u64) -> Result<ListsAndNotesSnapshot, String> {
-    let (path, mut items) = load_tasks_vec(app).await?;
-    for item in &mut items {
-        if item.id == id {
-            item.completed = !item.completed;
-            break;
-        }
-    }
-    save_tasks_vec(app, &path, &items).await?;
-    get_lists_and_notes_snapshot(app).await
-}
-
-pub async fn ui_delete_task(app: &AppHandle, id: u64) -> Result<ListsAndNotesSnapshot, String> {
-    let (path, mut items) = load_tasks_vec(app).await?;
-    items.retain(|t| t.id != id);
-    save_tasks_vec(app, &path, &items).await?;
-    get_lists_and_notes_snapshot(app).await
-}
-
-pub async fn ui_clear_completed_tasks(app: &AppHandle) -> Result<ListsAndNotesSnapshot, String> {
-    let (path, mut items) = load_tasks_vec(app).await?;
-    items.retain(|t| !t.completed);
-    save_tasks_vec(app, &path, &items).await?;
-    get_lists_and_notes_snapshot(app).await
-}
-
-pub async fn ui_add_note(app: &AppHandle, content: &str) -> Result<ListsAndNotesSnapshot, String> {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return get_lists_and_notes_snapshot(app).await;
-    }
-    let (path, mut notes) = load_notes_vec(app).await?;
-    let next_id = notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
-    notes.push(SavedNote {
-        id: next_id,
-        content: trimmed.to_string(),
-        saved_at: Local::now().format("%Y-%m-%d %I:%M %p").to_string(),
-    });
-    save_notes_vec(app, &path, &notes).await?;
-    get_lists_and_notes_snapshot(app).await
-}
-
-pub async fn ui_delete_note(app: &AppHandle, id: u64) -> Result<ListsAndNotesSnapshot, String> {
-    let (path, mut notes) = load_notes_vec(app).await?;
-    notes.retain(|n| n.id != id);
-    save_notes_vec(app, &path, &notes).await?;
-    get_lists_and_notes_snapshot(app).await
-}
-
-// ---------------- MULTI-ENGINE LIVE WEB SEARCH + WIKIPEDIA INFOBOX ----------------
-
-pub async fn run_web_search(http: &reqwest::Client, query: &str) -> String {
+pub async fn run_web_search(
+    http: &reqwest::Client,
+    query: &str,
+    entity_hint: Option<&str>,
+) -> String {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return "Search query was empty.".to_string();
     }
 
-    let entity_query = extract_wikipedia_entity_query(trimmed);
+    let lookup_subject = entity_hint
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
 
+    // Stage 1: Multi-engine live web search + recent news headlines concurrently
     let (bing_hits, brave_hits, ddg_hits, recent_news) = tokio::join!(
         fetch_bing_rss(http, trimmed),
         fetch_brave_html(http, trimmed),
         fetch_duckduckgo_results(http, trimmed),
-        fetch_news_items(http, &entity_query, 4)
+        fetch_news_items(http, lookup_subject, 3)
     );
 
     let merged_web_hits = merge_web_hits(vec![bing_hits, brave_hits, ddg_hits], 8);
 
-    let (wiki_knowledge, top_page_excerpt) = tokio::join!(
-        fetch_wikipedia_knowledge(http, trimmed, &entity_query, &merged_web_hits),
-        fetch_top_organic_page_excerpt(http, &merged_web_hits)
+    // Stage 2: Wikipedia Section-0 (Infobox + Lead) + Top organic webpages (JSON-LD + tables + body)
+    let (wiki_knowledge, page_excerpts) = tokio::join!(
+        fetch_wikipedia_knowledge(http, trimmed, lookup_subject, &merged_web_hits),
+        fetch_top_organic_page_excerpts(http, &merged_web_hits, trimmed)
     );
 
     if merged_web_hits.is_empty()
         && wiki_knowledge.is_none()
         && recent_news.is_empty()
-        && top_page_excerpt.is_none()
+        && page_excerpts.is_empty()
     {
         return format!(
             "No live web results returned for \"{trimmed}\" (check internet connection)."
         );
     }
 
-    let mut fact_dates_corpus = String::new();
+    // Build fact corpus for present-day timeline annotation (excluding news article publish timestamps)
+    let mut fact_corpus = String::new();
     if let Some(ref wk) = wiki_knowledge {
         for (k, v) in &wk.infobox_facts {
-            fact_dates_corpus.push_str(k);
-            fact_dates_corpus.push_str(": ");
-            fact_dates_corpus.push_str(v);
-            fact_dates_corpus.push('\n');
+            fact_corpus.push_str(k);
+            fact_corpus.push_str(": ");
+            fact_corpus.push_str(v);
+            fact_corpus.push('\n');
         }
-        fact_dates_corpus.push_str(&wk.lead_summary);
-        fact_dates_corpus.push(' ');
+        fact_corpus.push_str(&wk.lead_summary);
+        fact_corpus.push(' ');
     }
     for hit in &merged_web_hits {
-        fact_dates_corpus.push_str(&hit.title);
-        fact_dates_corpus.push(' ');
-        fact_dates_corpus.push_str(&hit.snippet);
-        fact_dates_corpus.push(' ');
+        fact_corpus.push_str(&hit.title);
+        fact_corpus.push(' ');
+        fact_corpus.push_str(&hit.snippet);
+        fact_corpus.push(' ');
     }
-    if let Some((_, ref excerpt)) = top_page_excerpt {
-        fact_dates_corpus.push_str(excerpt);
+    for (_, excerpt) in &page_excerpts {
+        fact_corpus.push_str(excerpt);
+        fact_corpus.push(' ');
     }
 
-    let timeline_notes = extract_and_annotate_dates(&fact_dates_corpus);
-    let mut out = String::with_capacity(3200);
+    let timeline_notes = extract_and_annotate_dates(&fact_corpus);
+    let mut out = String::with_capacity(4000);
 
     if !timeline_notes.is_empty() {
         out.push_str("Timeline check relative to today:\n");
@@ -1985,33 +837,37 @@ pub async fn run_web_search(http: &reqwest::Client, query: &str) -> String {
 
     if let Some(wk) = wiki_knowledge {
         if !wk.infobox_facts.is_empty() {
-            out.push_str(&format!(
-                "\nVerified Facts (Wikipedia Infobox — {}):\n",
-                wk.title
-            ));
+            out.push_str(&format!("\nWikipedia Infobox ({}):\n", wk.title));
             for (k, v) in wk.infobox_facts {
                 out.push_str(&format!("- {k}: {v}\n"));
             }
         }
         if !wk.lead_summary.is_empty() {
-            let concise_lead = truncate_str_safe(&wk.lead_summary, 1100);
-            out.push_str(&format!("\nWikipedia Summary ({}): {concise_lead}\n", wk.title));
+            out.push_str(&format!(
+                "\nWikipedia Summary ({}): {}\n",
+                wk.title,
+                truncate_str_safe(&wk.lead_summary, 950)
+            ));
         }
     }
 
     if !merged_web_hits.is_empty() {
-        out.push_str("\nLive Web Search Results:\n");
+        out.push_str("\nLive Web Search Snippets:\n");
         for hit in merged_web_hits.iter().take(6) {
-            let short_snip = truncate_str_safe(&hit.snippet, 260);
-            out.push_str(&format!("- [{}] {}: {}\n", hit.engine, hit.title, short_snip));
+            out.push_str(&format!(
+                "- [{}] {}: {}\n",
+                hit.engine,
+                hit.title,
+                truncate_str_safe(&hit.snippet, 280)
+            ));
         }
     }
 
-    if let Some((source_url, excerpt)) = top_page_excerpt {
-        let short_excerpt = truncate_str_safe(&excerpt, 850);
-        out.push_str(&format!(
-            "\nTop Live Webpage Excerpt ({source_url}):\n{short_excerpt}\n"
-        ));
+    if !page_excerpts.is_empty() {
+        out.push_str("\nStructured Content Extracted from Top Live Webpages:\n");
+        for (source_url, excerpt) in page_excerpts {
+            out.push_str(&format!("Source ({source_url}):\n{excerpt}\n\n"));
+        }
     }
 
     if !recent_news.is_empty() {
@@ -2360,59 +1216,51 @@ fn decode_ddg_redirect_url(raw_href: &str) -> String {
     unescaped
 }
 
+// --- Wikipedia Discovery + General Specificity Filter (Zero Topic Blacklists) ---
+
 async fn fetch_wikipedia_knowledge(
     http: &reqwest::Client,
-    raw_query: &str,
-    entity_query: &str,
+    full_query: &str,
+    subject_query: &str,
     web_hits: &[WebHit],
 ) -> Option<WikiKnowledge> {
-    let mut candidate_titles: Vec<String> = Vec::new();
+    let mut candidate_titles: Vec<(String, bool)> = Vec::new(); // (title, came_from_top_web_hit)
 
-    for hit in web_hits {
+    // 1. Canonical `/wiki/` links ranked directly by web search engines for this exact query
+    for (idx, hit) in web_hits.iter().enumerate() {
         if let Some(slug_title) = extract_wikipedia_title_from_url(&hit.url) {
-            push_unique_ci(&mut candidate_titles, slug_title);
+            push_unique_wiki_candidate(&mut candidate_titles, slug_title, idx < 4);
         }
     }
 
-    for hit in web_hits.iter().take(3) {
-        if let Some(hint) = extract_leading_title_hint(&hit.title) {
-            if let Some(found) = search_wikipedia_titles(http, &hint, 2)
-                .await
-                .into_iter()
-                .next()
-            {
-                push_unique_ci(&mut candidate_titles, found);
-                break;
-            }
+    // 2. MediaWiki CirrusSearch on the primary subject (with spellcheck rewrites enabled)
+    for t in search_wikipedia_titles(http, subject_query, 3).await {
+        push_unique_wiki_candidate(&mut candidate_titles, t, false);
+    }
+
+    // 3. Fallback search on full query if subject_query yielded nothing
+    if candidate_titles.is_empty() && !full_query.eq_ignore_ascii_case(subject_query) {
+        for t in search_wikipedia_titles(http, full_query, 2).await {
+            push_unique_wiki_candidate(&mut candidate_titles, t, false);
         }
     }
 
-    for t in search_wikipedia_titles(http, entity_query, 3).await {
-        push_unique_ci(&mut candidate_titles, t);
-    }
-
-    let words: Vec<&str> = entity_query.split_whitespace().collect();
-    if candidate_titles.is_empty() && words.len() == 2 && words[0].len() <= 6 && words[1].len() <= 6
-    {
-        let joined_s = format!("{}s{}", words[0], words[1]);
-        for t in search_wikipedia_titles(http, &joined_s, 2).await {
-            push_unique_ci(&mut candidate_titles, t);
-        }
-    }
-
-    if candidate_titles.is_empty() && raw_query != entity_query {
-        for t in search_wikipedia_titles(http, raw_query, 2).await {
-            push_unique_ci(&mut candidate_titles, t);
-        }
-    }
-
-    for candidate in candidate_titles.into_iter().take(3) {
+    for (candidate, from_top_web) in candidate_titles.into_iter().take(3) {
         if let Some(knowledge) = fetch_wikipedia_section0(http, &candidate).await {
             let lead_lower = knowledge.lead_summary.to_ascii_lowercase();
             let is_disambig = knowledge.infobox_facts.is_empty()
                 && (lead_lower.contains("may refer to:")
                     || lead_lower.contains("most commonly refers to:"));
-            if !is_disambig {
+            if is_disambig {
+                continue;
+            }
+
+            // Accept if a web search engine explicitly ranked this `/wiki/` page in the top 4,
+            // OR if the article's title + lead summary covers the query's distinctive terms
+            // (which handles acronym redirects like "GTA 6" -> "Grand Theft Auto VI" while
+            // rejecting broad category pages when searching a specific brand/model).
+            if from_top_web || is_wikipedia_article_relevant(&knowledge, full_query, subject_query)
+            {
                 return Some(knowledge);
             }
         }
@@ -2421,13 +1269,55 @@ async fn fetch_wikipedia_knowledge(
     None
 }
 
-fn push_unique_ci(vec: &mut Vec<String>, item: String) {
-    let trimmed = item.trim();
+fn push_unique_wiki_candidate(vec: &mut Vec<(String, bool)>, title: String, from_web: bool) {
+    let trimmed = title.trim();
     if trimmed.is_empty() {
         return;
     }
-    if !vec.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
-        vec.push(trimmed.to_string());
+    if let Some(existing) = vec
+        .iter_mut()
+        .find(|(t, _)| t.eq_ignore_ascii_case(trimmed))
+    {
+        if from_web {
+            existing.1 = true;
+        }
+        return;
+    }
+    vec.push((trimmed.to_string(), from_web));
+}
+
+fn is_wikipedia_article_relevant(wk: &WikiKnowledge, full_query: &str, subject_query: &str) -> bool {
+    let function_words = [
+        "the", "and", "for", "with", "from", "that", "this", "what", "when", "where", "who",
+        "which", "how", "why", "are", "was", "were", "does", "did", "has", "have", "about",
+    ];
+
+    let reference_query = if subject_query.split_whitespace().count() >= 2 {
+        subject_query
+    } else {
+        full_query
+    };
+
+    let terms: Vec<String> = reference_query
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| w.len() >= 2 && !function_words.contains(&w.as_str()))
+        .collect();
+
+    if terms.is_empty() {
+        return true;
+    }
+
+    let haystack = format!("{} {}", wk.title, wk.lead_summary).to_lowercase();
+    let matched = terms
+        .iter()
+        .filter(|t| haystack.contains(t.as_str()))
+        .count();
+
+    if terms.len() >= 3 {
+        matched * 2 >= terms.len()
+    } else {
+        matched >= 1
     }
 }
 
@@ -2439,7 +1329,7 @@ fn extract_wikipedia_title_from_url(url: &str) -> Option<String> {
         return None;
     }
     let decoded = percent_decode(slug).replace('_', " ");
-    let blocked_prefixes = [
+    let namespaces = [
         "File:",
         "Category:",
         "Special:",
@@ -2449,30 +1339,10 @@ fn extract_wikipedia_title_from_url(url: &str) -> Option<String> {
         "Wikipedia:",
         "Template:",
     ];
-    if blocked_prefixes.iter().any(|p| decoded.starts_with(p)) {
+    if namespaces.iter().any(|p| decoded.starts_with(p)) {
         return None;
     }
     Some(decoded)
-}
-
-fn extract_leading_title_hint(web_title: &str) -> Option<String> {
-    let mut base = web_title.trim();
-    for sep in [" - ", " | ", " — ", " – ", " :: "] {
-        if let Some(pos) = base.find(sep) {
-            base = &base[..pos];
-            break;
-        }
-    }
-    if let Some(paren) = base.find(" (") {
-        base = &base[..paren];
-    }
-    let cleaned = base.trim();
-    let wc = cleaned.split_whitespace().count();
-    if cleaned.len() >= 3 && (1..=7).contains(&wc) {
-        Some(cleaned.to_string())
-    } else {
-        None
-    }
 }
 
 async fn search_wikipedia_titles(
@@ -2532,7 +1402,12 @@ async fn search_wikipedia_titles(
                         if let Some(arr) = d2["query"]["search"].as_array() {
                             for item in arr {
                                 if let Some(t) = item["title"].as_str() {
-                                    push_unique_ci(&mut titles, t.to_string());
+                                    let trimmed = t.trim();
+                                    if !trimmed.is_empty()
+                                        && !titles.iter().any(|x| x.eq_ignore_ascii_case(trimmed))
+                                    {
+                                        titles.push(trimmed.to_string());
+                                    }
                                 }
                             }
                         }
@@ -2746,11 +1621,15 @@ fn clean_cell_with_separators(cell_html: &str) -> String {
         .join("; ")
 }
 
-async fn fetch_top_organic_page_excerpt(
+// --- Universal Webpage Reader: Schema.org JSON-LD + Meta + HTML Tables + Query-Driven Windowing ---
+
+async fn fetch_top_organic_page_excerpts(
     http: &reqwest::Client,
     web_hits: &[WebHit],
-) -> Option<(String, String)> {
-    let skip_hosts = [
+    query: &str,
+) -> Vec<(String, String)> {
+    // Skip duplicate Wikipedia pages (handled via MediaWiki API) and video/login-walled SPA hosts
+    let non_article_hosts = [
         "wikipedia.org",
         "youtube.com",
         "youtu.be",
@@ -2759,22 +1638,53 @@ async fn fetch_top_organic_page_excerpt(
         "twitter.com",
         "x.com",
         "tiktok.com",
-        "reddit.com",
     ];
 
-    let candidate_url = web_hits
+    let candidates: Vec<String> = web_hits
         .iter()
-        .map(|h| h.url.trim())
-        .find(|u| {
+        .map(|h| h.url.trim().to_string())
+        .filter(|u| {
             (u.starts_with("https://") || u.starts_with("http://"))
-                && !skip_hosts.iter().any(|h| u.contains(h))
-        })?;
+                && !non_article_hosts.iter().any(|h| u.contains(h))
+        })
+        .take(3)
+        .collect();
 
+    let (r1, r2, r3) = tokio::join!(
+        async {
+            match candidates.first() {
+                Some(url) => fetch_single_page_excerpt(http, url, Some(query), 1350).await,
+                None => None,
+            }
+        },
+        async {
+            match candidates.get(1) {
+                Some(url) => fetch_single_page_excerpt(http, url, Some(query), 1350).await,
+                None => None,
+            }
+        },
+        async {
+            match candidates.get(2) {
+                Some(url) => fetch_single_page_excerpt(http, url, Some(query), 1350).await,
+                None => None,
+            }
+        }
+    );
+
+    [r1, r2, r3].into_iter().flatten().take(2).collect()
+}
+
+async fn fetch_single_page_excerpt(
+    http: &reqwest::Client,
+    url: &str,
+    focus_query: Option<&str>,
+    window_chars: usize,
+) -> Option<(String, String)> {
     let resp = http
-        .get(candidate_url)
+        .get(url)
         .header("User-Agent", BROWSER_USER_AGENT)
         .header("Accept", "text/html,application/xhtml+xml")
-        .timeout(Duration::from_millis(3500))
+        .timeout(Duration::from_millis(4800))
         .send()
         .await
         .ok()?;
@@ -2784,22 +1694,1041 @@ async fn fetch_top_organic_page_excerpt(
     }
 
     let raw_html = resp.text().await.ok()?;
-    let s1 = remove_tag_blocks(&raw_html, "script");
-    let s2 = remove_tag_blocks(&s1, "style");
-    let s3 = remove_tag_blocks(&s2, "nav");
-    let s4 = remove_tag_blocks(&s3, "footer");
-    let s5 = remove_tag_blocks(&s4, "header");
-    let plain = clean_html_text(&s5);
+    let full_structured = parse_html_with_structured_metadata(&raw_html);
 
-    if plain.len() < 120 {
+    if full_structured.len() < 100 {
         return None;
     }
 
-    let excerpt: String = plain.chars().take(900).collect();
-    Some((candidate_url.to_string(), excerpt))
+    let excerpt = match focus_query {
+        Some(q) if !q.trim().is_empty() => {
+            extract_relevant_window(&full_structured, q, window_chars)
+        }
+        _ => full_structured.chars().take(window_chars).collect(),
+    };
+
+    Some((url.to_string(), excerpt))
 }
 
-// ---------------- NEWS, WEBPAGE READER, CURRENCY, UNITS, DICTIONARY & MULTI-DAY WEATHER ----------------
+/// Extracts Schema.org JSON-LD (`application/ld+json`), `<meta>` descriptions, and table-aware
+/// body text so specs, nutrition, prices, events, and articles survive even on JS-heavy sites.
+fn parse_html_with_structured_metadata(raw_html: &str) -> String {
+    let meta_desc = extract_meta_descriptions(raw_html);
+    let json_ld = extract_json_ld_facts(raw_html);
+
+    let s1 = remove_tag_blocks(raw_html, "script");
+    let s2 = remove_tag_blocks(&s1, "style");
+    let s3 = remove_tag_blocks(&s2, "noscript");
+    let s4 = remove_tag_blocks(&s3, "svg");
+    let s5 = remove_tag_blocks(&s4, "nav");
+    let s6 = remove_tag_blocks(&s5, "footer");
+    let s7 = remove_tag_blocks(&s6, "header");
+    let body_text = html_to_structured_text(&s7);
+
+    let mut sections = Vec::new();
+    if !meta_desc.is_empty() {
+        sections.push(format!("Page Summary: {meta_desc}"));
+    }
+    if !json_ld.is_empty() {
+        sections.push(format!("Structured Page Data:\n{json_ld}"));
+    }
+    if !body_text.is_empty() {
+        sections.push(body_text);
+    }
+
+    sections.join("\n\n")
+}
+
+fn extract_meta_descriptions(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut found = Vec::new();
+    let mut pos = 0usize;
+
+    while let Some(rel) = lower[pos..].find("<meta ") {
+        let start = pos + rel;
+        let Some(rel_gt) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + rel_gt;
+        let tag_orig = &html[start..end];
+        let tag_lower = &lower[start..end];
+
+        let is_desc = tag_lower.contains("name=\"description\"")
+            || tag_lower.contains("name='description'")
+            || tag_lower.contains("property=\"og:description\"")
+            || tag_lower.contains("property='og:description'");
+
+        if is_desc {
+            if let Some(content) = extract_attr_value(tag_orig, "content") {
+                let clean = clean_html_text(&content);
+                if clean.len() >= 25 && !found.contains(&clean) {
+                    found.push(clean);
+                    if found.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        pos = end + 1;
+    }
+
+    found.join(" | ")
+}
+
+fn extract_json_ld_facts(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut lines = Vec::new();
+    let mut pos = 0usize;
+
+    while lines.len() < 32 {
+        let Some(rel_s) = lower[pos..].find("<script") else {
+            break;
+        };
+        let s_start = pos + rel_s;
+        let Some(rel_gt) = lower[s_start..].find('>') else {
+            break;
+        };
+        let open_end = s_start + rel_gt;
+        let open_tag = &lower[s_start..=open_end];
+        let content_start = open_end + 1;
+
+        let Some(rel_close) = lower[content_start..].find("</script>") else {
+            break;
+        };
+        let content_end = content_start + rel_close;
+
+        if open_tag.contains("application/ld+json") {
+            let raw_json = html[content_start..content_end].trim();
+            if let Ok(val) = serde_json::from_str::<Value>(raw_json) {
+                flatten_json_ld(&val, "", &mut lines, 32);
+            }
+        }
+
+        pos = content_end + 9;
+    }
+
+    let joined = lines.join("\n");
+    truncate_str_safe(&joined, 1500).to_string()
+}
+
+fn flatten_json_ld(val: &Value, prefix: &str, out: &mut Vec<String>, max_lines: usize) {
+    if out.len() >= max_lines {
+        return;
+    }
+
+    match val {
+        Value::Object(map) => {
+            // Schema.org PropertyValue pattern (`{"name": "Protein", "value": "20 g"}`)
+            if let (Some(Value::String(n)), Some(v)) = (map.get("name"), map.get("value")) {
+                if map.len() <= 5 && (v.is_string() || v.is_number()) {
+                    let unit = map.get("unitText").and_then(|u| u.as_str()).unwrap_or("");
+                    let v_str = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    let clean_n = clean_html_text(n);
+                    let clean_v = clean_html_text(&v_str);
+                    if !clean_n.is_empty() && !clean_v.is_empty() {
+                        let line = if unit.is_empty() {
+                            format!("{clean_n}: {clean_v}")
+                        } else {
+                            format!("{clean_n}: {clean_v} {unit}")
+                        };
+                        if !out.contains(&line) {
+                            out.push(line);
+                        }
+                        return;
+                    }
+                }
+            }
+
+            let skip_keys = [
+                "@context",
+                "@id",
+                "url",
+                "contenturl",
+                "thumbnailurl",
+                "embedurl",
+                "sameas",
+                "image",
+                "logo",
+                "potentialaction",
+                "mainentityofpage",
+                "breadcrumb",
+            ];
+
+            for (k, v) in map {
+                if out.len() >= max_lines {
+                    break;
+                }
+                let k_low = k.to_ascii_lowercase();
+                if skip_keys.contains(&k_low.as_str()) {
+                    continue;
+                }
+                let label = if k == "@type" {
+                    if prefix.is_empty() {
+                        "Type".to_string()
+                    } else {
+                        continue;
+                    }
+                } else if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                flatten_json_ld(v, &label, out, max_lines);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter().take(12) {
+                if out.len() >= max_lines {
+                    break;
+                }
+                flatten_json_ld(item, prefix, out, max_lines);
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("http://")
+                || trimmed.starts_with("https://")
+            {
+                return;
+            }
+            let clean = clean_html_text(truncate_str_safe(trimmed, 320));
+            if !clean.is_empty() && !prefix.is_empty() {
+                let line = format!("{prefix}: {clean}");
+                if !out.contains(&line) {
+                    out.push(line);
+                }
+            }
+        }
+        Value::Number(n) => {
+            if !prefix.is_empty() {
+                let line = format!("{prefix}: {n}");
+                if !out.contains(&line) {
+                    out.push(line);
+                }
+            }
+        }
+        Value::Bool(b) => {
+            if !prefix.is_empty() {
+                let line = format!("{prefix}: {b}");
+                if !out.contains(&line) {
+                    out.push(line);
+                }
+            }
+        }
+        Value::Null => {}
+    }
+}
+
+fn html_to_structured_text(html: &str) -> String {
+    let mut spaced = String::with_capacity(html.len());
+    let mut i = 0usize;
+    let bytes = html.as_bytes();
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(rel_gt) = html[i..].find('>') {
+                let tag = html[i + 1..i + rel_gt].trim().to_ascii_lowercase();
+                if tag.starts_with("/td") || tag.starts_with("/th") {
+                    spaced.push_str(" | ");
+                } else if tag.starts_with("/tr")
+                    || tag.starts_with("/p")
+                    || tag.starts_with("/li")
+                    || tag.starts_with("/div")
+                    || tag.starts_with("/h")
+                    || tag.starts_with("br")
+                {
+                    spaced.push('\n');
+                } else {
+                    spaced.push(' ');
+                }
+                i += rel_gt + 1;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap_or(' ');
+        spaced.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let decoded = spaced
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&#039;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&#160;", " ")
+        .replace("&ndash;", "-")
+        .replace("&#8211;", "-")
+        .replace("&mdash;", "—")
+        .replace("&#8212;", "—")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+
+    decoded
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Query-driven sliding window selector across up to 55,000 characters: scores windows solely
+/// by distinct query-term overlap and generic structured-data density (numbers, key:value pairs, tables).
+fn extract_relevant_window(text: &str, query: &str, window_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().take(55_000).collect();
+    if chars.len() <= window_chars {
+        return chars.iter().collect();
+    }
+
+    let function_words = [
+        "the", "and", "for", "with", "from", "that", "this", "what", "when", "where", "how",
+        "are", "was", "were", "does", "did", "can", "into", "about", "your", "have",
+    ];
+    let query_terms: Vec<String> = query
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| w.len() >= 2 && !function_words.contains(&w.as_str()))
+        .collect();
+
+    let step = window_chars / 2;
+    let mut best_start = 0usize;
+    let mut best_score = 0usize;
+
+    let mut start = 0usize;
+    while start < chars.len() {
+        let end = (start + window_chars).min(chars.len());
+        let slice_str: String = chars[start..end].iter().collect();
+        let lower = slice_str.to_lowercase();
+
+        let mut distinct_hits = 0usize;
+        let mut term_score = 0usize;
+        for qt in &query_terms {
+            let count = lower.matches(qt.as_str()).count();
+            if count > 0 {
+                distinct_hits += 1;
+                let weight = if qt.len() >= 5 { 3 } else { 2 };
+                term_score += count.min(4) * weight;
+            }
+        }
+        let mut score = distinct_hits * 12 + term_score;
+
+        if distinct_hits >= 1 {
+            let numeric_tokens = lower
+                .split_whitespace()
+                .filter(|tok| tok.chars().any(|c| c.is_ascii_digit()))
+                .count();
+            let structured_markers = slice_str.matches('|').count() + slice_str.matches(':').count();
+            score += numeric_tokens.min(18) * 2 + structured_markers.min(16);
+        }
+
+        if score > best_score {
+            best_score = score;
+            best_start = start;
+        }
+
+        if end == chars.len() {
+            break;
+        }
+        start += step;
+    }
+
+    let best_end = (best_start + window_chars).min(chars.len());
+    let window: String = chars[best_start..best_end].iter().collect();
+    if best_start > 320 {
+        let lead: String = chars[..240.min(chars.len())].iter().collect();
+        format!("{lead}\n...\n{window}")
+    } else {
+        window
+    }
+}
+
+// ---------------- 5. PRESENT-DAY CHRONO TIMELINE CHECKER ----------------
+
+fn strip_audit_timestamps(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let markers = [
+        "checked for updates on ",
+        "last updated on ",
+        "last modified on ",
+        "page updated on ",
+        "retrieved on ",
+        "accessed on ",
+    ];
+
+    let mut out = input.to_string();
+    for marker in markers {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(marker) {
+            let start = search_from + rel;
+            let mut end = start;
+            for (chars_seen, (idx, ch)) in out[start..].char_indices().enumerate() {
+                end = start + idx + ch.len_utf8();
+                if chars_seen >= marker.len() + 26 {
+                    break;
+                }
+            }
+            let spaces = " ".repeat(end - start);
+            out.replace_range(start..end, &spaces);
+            search_from = end;
+        }
+    }
+    out
+}
+
+fn extract_and_annotate_dates(raw_fact_text: &str) -> Vec<String> {
+    let cleaned_text = strip_audit_timestamps(raw_fact_text);
+    let today = Local::now().date_naive();
+    let tokens: Vec<&str> = cleaned_text
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(c, ',' | ';' | '|' | '(' | ')' | '[' | ']' | '"' | '\'' | '/')
+        })
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    let mut exact_dates = BTreeSet::new();
+    let mut month_years = BTreeSet::new();
+
+    for &tok in &tokens {
+        if tok.len() == 10 && tok.as_bytes()[4] == b'-' && tok.as_bytes()[7] == b'-' {
+            if let Ok(d) = NaiveDate::parse_from_str(tok, "%Y-%m-%d") {
+                if (today.year() - 4..=today.year() + 5).contains(&d.year()) {
+                    exact_dates.insert(d);
+                }
+            }
+        }
+    }
+
+    for w in tokens.windows(3) {
+        if let (Some(m), Some(d), Some(y)) = (
+            parse_month_name(w[0]),
+            parse_day_number(w[1]),
+            parse_year_number(w[2]),
+        ) {
+            if let Some(date) = NaiveDate::from_ymd_opt(y, m, d) {
+                if (today.year() - 4..=today.year() + 5).contains(&date.year()) {
+                    exact_dates.insert(date);
+                }
+            }
+        } else if let (Some(d), Some(m), Some(y)) = (
+            parse_day_number(w[0]),
+            parse_month_name(w[1]),
+            parse_year_number(w[2]),
+        ) {
+            if let Some(date) = NaiveDate::from_ymd_opt(y, m, d) {
+                if (today.year() - 4..=today.year() + 5).contains(&date.year()) {
+                    exact_dates.insert(date);
+                }
+            }
+        }
+    }
+
+    for w in tokens.windows(2) {
+        if let (Some(m), Some(y)) = (parse_month_name(w[0]), parse_year_number(w[1])) {
+            if (today.year() - 3..=today.year() + 5).contains(&y) {
+                month_years.insert((y, m));
+            }
+        }
+    }
+
+    let mut notes = Vec::new();
+    let today_iso = today.format("%Y-%m-%d").to_string();
+
+    for date in exact_dates.iter().rev().take(6) {
+        let diff = date.signed_duration_since(today).num_days();
+        let human = date.format("%B %d, %Y").to_string();
+        let iso = date.format("%Y-%m-%d").to_string();
+
+        if diff < 0 {
+            notes.push(format!(
+                "- {human} ({iso}): IN THE PAST ({} days ago, before {today_iso}) -> use past tense.",
+                -diff
+            ));
+        } else if diff == 0 {
+            notes.push(format!(
+                "- {human} ({iso}): TODAY ({today_iso}) -> use present tense."
+            ));
+        } else {
+            notes.push(format!(
+                "- {human} ({iso}): IN THE FUTURE (in {diff} days, after {today_iso}) -> use future tense."
+            ));
+        }
+    }
+
+    for (y, m) in month_years.into_iter().rev().take(3) {
+        if exact_dates.iter().any(|d| d.year() == y && d.month() == m) {
+            continue;
+        }
+        if let Some(first_of_month) = NaiveDate::from_ymd_opt(y, m, 1) {
+            let label = first_of_month.format("%B %Y").to_string();
+            if (y, m) < (today.year(), today.month()) {
+                notes.push(format!("- {label}: PAST MONTH -> use past tense."));
+            } else if (y, m) > (today.year(), today.month()) {
+                notes.push(format!("- {label}: FUTURE MONTH -> use future tense."));
+            }
+        }
+    }
+
+    notes
+}
+
+fn parse_month_name(token: &str) -> Option<u32> {
+    match token.to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_day_number(token: &str) -> Option<u32> {
+    let lower = token.to_ascii_lowercase();
+    let digits = lower
+        .strip_suffix("st")
+        .or_else(|| lower.strip_suffix("nd"))
+        .or_else(|| lower.strip_suffix("rd"))
+        .or_else(|| lower.strip_suffix("th"))
+        .unwrap_or(&lower);
+    let d: u32 = digits.parse().ok()?;
+    if (1..=31).contains(&d) {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+fn parse_year_number(token: &str) -> Option<i32> {
+    if token.len() == 4 && token.bytes().all(|b| b.is_ascii_digit()) {
+        let y: i32 = token.parse().ok()?;
+        if (1990..=2040).contains(&y) {
+            Some(y)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+// ---------------- 6. LOCAL LISTS, NOTES, TIMERS & QUANTITY SCALING (ZERO DOMAIN HARDCODING) ----------------
+
+fn tasks_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Cannot access app data folder: {e}"))?;
+    Ok(base.join("assistant_tasks.json"))
+}
+
+fn notes_file_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let base = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("Cannot access app data folder: {e}"))?;
+    Ok(base.join("assistant_notes.json"))
+}
+
+fn normalize_category(raw_category: &str) -> String {
+    let trimmed = raw_category.trim();
+    if trimmed.is_empty() {
+        return "General".into();
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "General".into(),
+    }
+}
+
+async fn load_tasks_vec(app: &AppHandle) -> Result<(PathBuf, Vec<TodoItem>), String> {
+    let path = tasks_file_path(app)?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent).await;
+    }
+    let items: Vec<TodoItem> = if let Ok(raw) = fs::read_to_string(&path).await {
+        serde_json::from_str(&raw).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok((path, items))
+}
+
+async fn save_tasks_vec(app: &AppHandle, path: &PathBuf, items: &[TodoItem]) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(items).map_err(|e| e.to_string())?;
+    fs::write(path, serialized).await.map_err(|e| e.to_string())?;
+    let _ = app.emit("tasks-notes-updated", true);
+    Ok(())
+}
+
+async fn load_notes_vec(app: &AppHandle) -> Result<(PathBuf, Vec<SavedNote>), String> {
+    let path = notes_file_path(app)?;
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent).await;
+    }
+    let notes: Vec<SavedNote> = if let Ok(raw) = fs::read_to_string(&path).await {
+        serde_json::from_str(&raw).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok((path, notes))
+}
+
+async fn save_notes_vec(app: &AppHandle, path: &PathBuf, notes: &[SavedNote]) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(notes).map_err(|e| e.to_string())?;
+    fs::write(path, serialized).await.map_err(|e| e.to_string())?;
+    let _ = app.emit("tasks-notes-updated", true);
+    Ok(())
+}
+
+async fn run_tasks(app: &AppHandle, args: &Value) -> String {
+    let Ok((path, mut items)) = load_tasks_vec(app).await else {
+        return json!({ "error": "Could not access local tasks storage." }).to_string();
+    };
+
+    let action = args["action"].as_str().unwrap_or("list");
+    let single_task = args["task"].as_str().unwrap_or("").trim();
+    let default_cat = args["category"].as_str().unwrap_or("");
+
+    match action {
+        "add" => {
+            let mut batch: Vec<(String, String)> = Vec::new();
+
+            if let Some(arr) = args["items"].as_array() {
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        let clean = s.trim();
+                        if !clean.is_empty() {
+                            batch.push((clean.to_string(), default_cat.to_string()));
+                        }
+                    } else if let Some(t) = entry["task"].as_str() {
+                        let clean = t.trim();
+                        let cat = entry["category"].as_str().unwrap_or(default_cat);
+                        if !clean.is_empty() {
+                            batch.push((clean.to_string(), cat.to_string()));
+                        }
+                    }
+                }
+            }
+
+            if !single_task.is_empty() {
+                for line in single_task.lines() {
+                    let clean = line
+                        .trim()
+                        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•'))
+                        .trim();
+                    if !clean.is_empty() {
+                        batch.push((clean.to_string(), default_cat.to_string()));
+                    }
+                }
+            }
+
+            if batch.is_empty() {
+                return json!({ "error": "Provide `task` or `items` to add." }).to_string();
+            }
+
+            let mut next_id = items.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+            let now_str = Local::now().format("%Y-%m-%d %I:%M %p").to_string();
+            let mut added = Vec::new();
+
+            for (raw_task, raw_cat) in batch {
+                let already_open = items
+                    .iter()
+                    .any(|existing| !existing.completed && existing.task.eq_ignore_ascii_case(&raw_task));
+                if already_open {
+                    continue;
+                }
+                let item = TodoItem {
+                    id: next_id,
+                    task: raw_task,
+                    category: normalize_category(&raw_cat),
+                    completed: false,
+                    created_at: now_str.clone(),
+                };
+                next_id += 1;
+                items.push(item.clone());
+                added.push(item);
+            }
+
+            let _ = save_tasks_vec(app, &path, &items).await;
+            json!({
+                "status": "added",
+                "added_count": added.len(),
+                "added_items": added
+            })
+            .to_string()
+        }
+        "complete" => {
+            let needle = single_task.to_lowercase();
+            let mut matched = 0usize;
+            for item in &mut items {
+                if !item.completed
+                    && (item.id.to_string() == needle
+                        || (!needle.is_empty() && item.task.to_lowercase().contains(&needle)))
+                {
+                    item.completed = true;
+                    matched += 1;
+                }
+            }
+            let _ = save_tasks_vec(app, &path, &items).await;
+            json!({ "status": "completed", "updated_count": matched }).to_string()
+        }
+        "delete" => {
+            let before = items.len();
+            let needle = single_task.to_lowercase();
+            items.retain(|t| {
+                t.id.to_string() != needle
+                    && (needle.is_empty() || !t.task.to_lowercase().contains(&needle))
+            });
+            let removed = before.saturating_sub(items.len());
+            let _ = save_tasks_vec(app, &path, &items).await;
+            json!({ "status": "deleted", "removed_count": removed }).to_string()
+        }
+        _ => {
+            let pending: Vec<&TodoItem> = items.iter().filter(|t| !t.completed).collect();
+            let completed: Vec<&TodoItem> = items.iter().filter(|t| t.completed).collect();
+            json!({
+                "pending_count": pending.len(),
+                "pending_tasks": pending,
+                "completed_tasks": completed
+            })
+            .to_string()
+        }
+    }
+}
+
+async fn run_notes(app: &AppHandle, action: &str, content: &str) -> String {
+    let Ok((path, mut notes)) = load_notes_vec(app).await else {
+        return json!({ "error": "Could not access local notes storage." }).to_string();
+    };
+    let trimmed = content.trim();
+
+    match action {
+        "save" => {
+            if trimmed.is_empty() {
+                return json!({ "error": "Note content cannot be empty." }).to_string();
+            }
+            let next_id = notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+            let note = SavedNote {
+                id: next_id,
+                content: trimmed.to_string(),
+                saved_at: Local::now().format("%Y-%m-%d %I:%M %p").to_string(),
+            };
+            notes.push(note.clone());
+            let _ = save_notes_vec(app, &path, &notes).await;
+            json!({ "status": "saved", "note": note }).to_string()
+        }
+        "delete" => {
+            let before = notes.len();
+            let needle = trimmed.to_lowercase();
+            notes.retain(|n| {
+                !n.content.to_lowercase().contains(&needle) && n.id.to_string() != needle
+            });
+            let removed = before.saturating_sub(notes.len());
+            let _ = save_notes_vec(app, &path, &notes).await;
+            json!({ "status": "deleted", "removed_count": removed }).to_string()
+        }
+        _ => {
+            let needle = trimmed.to_lowercase();
+            let filtered: Vec<&SavedNote> = notes
+                .iter()
+                .filter(|n| needle.is_empty() || n.content.to_lowercase().contains(&needle))
+                .collect();
+            json!({ "count": filtered.len(), "notes": filtered }).to_string()
+        }
+    }
+}
+
+// Optional CRUD helpers kept compatible with existing Tauri commands in lib.rs
+#[allow(dead_code)]
+pub async fn get_lists_and_notes_snapshot(app: &AppHandle) -> Result<ListsAndNotesSnapshot, String> {
+    let (_, tasks) = load_tasks_vec(app).await?;
+    let (_, mut notes) = load_notes_vec(app).await?;
+    notes.reverse();
+    Ok(ListsAndNotesSnapshot { tasks, notes })
+}
+
+#[allow(dead_code)]
+pub async fn ui_add_task(
+    app: &AppHandle,
+    task: &str,
+    category: &str,
+) -> Result<ListsAndNotesSnapshot, String> {
+    let trimmed = task.trim();
+    if trimmed.is_empty() {
+        return get_lists_and_notes_snapshot(app).await;
+    }
+    let (path, mut items) = load_tasks_vec(app).await?;
+    let next_id = items.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    items.push(TodoItem {
+        id: next_id,
+        task: trimmed.to_string(),
+        category: normalize_category(category),
+        completed: false,
+        created_at: Local::now().format("%Y-%m-%d %I:%M %p").to_string(),
+    });
+    save_tasks_vec(app, &path, &items).await?;
+    get_lists_and_notes_snapshot(app).await
+}
+
+#[allow(dead_code)]
+pub async fn ui_toggle_task(app: &AppHandle, id: u64) -> Result<ListsAndNotesSnapshot, String> {
+    let (path, mut items) = load_tasks_vec(app).await?;
+    for item in &mut items {
+        if item.id == id {
+            item.completed = !item.completed;
+            break;
+        }
+    }
+    save_tasks_vec(app, &path, &items).await?;
+    get_lists_and_notes_snapshot(app).await
+}
+
+#[allow(dead_code)]
+pub async fn ui_delete_task(app: &AppHandle, id: u64) -> Result<ListsAndNotesSnapshot, String> {
+    let (path, mut items) = load_tasks_vec(app).await?;
+    items.retain(|t| t.id != id);
+    save_tasks_vec(app, &path, &items).await?;
+    get_lists_and_notes_snapshot(app).await
+}
+
+#[allow(dead_code)]
+pub async fn ui_clear_completed_tasks(app: &AppHandle) -> Result<ListsAndNotesSnapshot, String> {
+    let (path, mut items) = load_tasks_vec(app).await?;
+    items.retain(|t| !t.completed);
+    save_tasks_vec(app, &path, &items).await?;
+    get_lists_and_notes_snapshot(app).await
+}
+
+#[allow(dead_code)]
+pub async fn ui_add_note(app: &AppHandle, content: &str) -> Result<ListsAndNotesSnapshot, String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return get_lists_and_notes_snapshot(app).await;
+    }
+    let (path, mut notes) = load_notes_vec(app).await?;
+    let next_id = notes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+    notes.push(SavedNote {
+        id: next_id,
+        content: trimmed.to_string(),
+        saved_at: Local::now().format("%Y-%m-%d %I:%M %p").to_string(),
+    });
+    save_notes_vec(app, &path, &notes).await?;
+    get_lists_and_notes_snapshot(app).await
+}
+
+#[allow(dead_code)]
+pub async fn ui_delete_note(app: &AppHandle, id: u64) -> Result<ListsAndNotesSnapshot, String> {
+    let (path, mut notes) = load_notes_vec(app).await?;
+    notes.retain(|n| n.id != id);
+    save_notes_vec(app, &path, &notes).await?;
+    get_lists_and_notes_snapshot(app).await
+}
+
+fn run_scale_quantities(args: &Value) -> String {
+    let from = args["from_servings"]
+        .as_f64()
+        .or_else(|| args["from_servings"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(1.0);
+    let to = args["to_servings"]
+        .as_f64()
+        .or_else(|| args["to_servings"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(1.0);
+
+    if from <= 0.0 || to <= 0.0 {
+        return json!({ "error": "Original and target quantities must be greater than zero." })
+            .to_string();
+    }
+
+    let ratio = to / from;
+    let mut scaled_lines = Vec::new();
+
+    if let Some(arr) = args["ingredients"].as_array() {
+        for item in arr {
+            if let Some(line) = item.as_str() {
+                scaled_lines.push(scale_single_quantity_line(line, ratio));
+            }
+        }
+    }
+
+    json!({
+        "original": from,
+        "target": to,
+        "scale_factor": format!("{ratio:.2}"),
+        "scaled_items": scaled_lines
+    })
+    .to_string()
+}
+
+fn scale_single_quantity_line(raw_line: &str, ratio: f64) -> String {
+    let normalized = raw_line
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•'))
+        .trim()
+        .replace('½', " 1/2")
+        .replace('¼', " 1/4")
+        .replace('¾', " 3/4")
+        .replace('⅓', " 1/3")
+        .replace('⅔', " 2/3")
+        .replace('⅛', " 1/8");
+
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if tokens.is_empty() {
+        return String::new();
+    }
+
+    if let Some((qty, consumed)) = parse_leading_quantity(&tokens) {
+        let scaled = qty * ratio;
+        let pretty_qty = format_fractional_quantity(scaled);
+        let remainder = tokens[consumed..].join(" ");
+        if remainder.is_empty() {
+            pretty_qty
+        } else {
+            format!("{pretty_qty} {remainder}")
+        }
+    } else {
+        normalized
+    }
+}
+
+fn parse_leading_quantity(tokens: &[&str]) -> Option<(f64, usize)> {
+    let first = parse_number_or_fraction(tokens[0])?;
+    if tokens.len() >= 2 && tokens[1].contains('/') {
+        if let Some(frac) = parse_number_or_fraction(tokens[1]) {
+            return Some((first + frac, 2));
+        }
+    }
+    Some((first, 1))
+}
+
+fn parse_number_or_fraction(tok: &str) -> Option<f64> {
+    if let Some((num_s, den_s)) = tok.split_once('/') {
+        let n: f64 = num_s.parse().ok()?;
+        let d: f64 = den_s.parse().ok()?;
+        if d > 0.0 {
+            return Some(n / d);
+        }
+        return None;
+    }
+    tok.parse::<f64>().ok()
+}
+
+fn format_fractional_quantity(val: f64) -> String {
+    if val <= 0.0 {
+        return "0".into();
+    }
+    let whole = val.floor() as i64;
+    let frac = val - (whole as f64);
+
+    let common_fracs = [
+        (0.0, ""),
+        (0.125, "1/8"),
+        (0.25, "1/4"),
+        (1.0 / 3.0, "1/3"),
+        (0.5, "1/2"),
+        (2.0 / 3.0, "2/3"),
+        (0.75, "3/4"),
+        (1.0, "CARRY"),
+    ];
+
+    for (target, label) in common_fracs {
+        if (frac - target).abs() <= 0.035 {
+            if label == "CARRY" {
+                return format!("{}", whole + 1);
+            }
+            if label.is_empty() {
+                return format!("{whole}");
+            }
+            if whole == 0 {
+                return label.to_string();
+            }
+            return format!("{whole} {label}");
+        }
+    }
+
+    format!("{val:.2}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
+fn run_set_timer(app: &AppHandle, args: &Value) -> String {
+    let minutes = args["minutes"]
+        .as_f64()
+        .or_else(|| args["minutes"].as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0.0);
+
+    let total_secs = (minutes * 60.0).round() as u64;
+    if total_secs == 0 || total_secs > 14_400 {
+        return json!({
+            "error": "Timer duration must be between 5 seconds and 240 minutes (4 hours)."
+        })
+        .to_string();
+    }
+
+    let label = args["label"]
+        .as_str()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Timer")
+        .to_string();
+
+    let id = NEXT_TIMER_ID.fetch_add(1, Ordering::SeqCst);
+    let handle = app.clone();
+    let label_for_task = label.clone();
+
+    let _ = app.emit(
+        "timer-updated",
+        TimerUpdatePayload {
+            id,
+            label: label.clone(),
+            remaining_secs: total_secs,
+            done: false,
+        },
+    );
+
+    tauri::async_runtime::spawn(async move {
+        let mut rem = total_secs;
+        while rem > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            rem -= 1;
+            let _ = handle.emit(
+                "timer-updated",
+                TimerUpdatePayload {
+                    id,
+                    label: label_for_task.clone(),
+                    remaining_secs: rem,
+                    done: rem == 0,
+                },
+            );
+        }
+    });
+
+    json!({
+        "status": "started",
+        "timer_id": id,
+        "label": label,
+        "duration_seconds": total_secs
+    })
+    .to_string()
+}
+
+// ---------------- 7. NEWS, WEBPAGE READER, CURRENCY, UNITS, DICTIONARY, CLOCK & WEATHER ----------------
 
 async fn fetch_news_items(
     http: &reqwest::Client,
@@ -2904,37 +2833,22 @@ fn extract_xml_tag(xml: &str, tag: &str) -> String {
         .to_string()
 }
 
-async fn run_read_webpage(http: &reqwest::Client, url: &str) -> String {
+async fn run_read_webpage(http: &reqwest::Client, url: &str, focus: Option<&str>) -> String {
     let trimmed = url.trim();
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return json!({ "error": "Please provide a full http:// or https:// URL." }).to_string();
     }
 
-    let Ok(resp) = http
-        .get(trimmed)
-        .header("User-Agent", BROWSER_USER_AGENT)
-        .timeout(Duration::from_secs(8))
-        .send()
-        .await
-    else {
-        return json!({ "error": "Could not open that webpage." }).to_string();
-    };
-
-    let Ok(raw_html) = resp.text().await else {
-        return json!({ "error": "Could not read webpage text." }).to_string();
-    };
-
-    let without_scripts = remove_tag_blocks(&raw_html, "script");
-    let without_styles = remove_tag_blocks(&without_scripts, "style");
-    let plain = clean_html_text(&without_styles);
-    let excerpt: String = plain.chars().take(3200).collect();
-
-    json!({
-        "timeline_check": extract_and_annotate_dates(&excerpt),
-        "url": trimmed,
-        "content_excerpt": excerpt
-    })
-    .to_string()
+    match fetch_single_page_excerpt(http, trimmed, focus, 3400).await {
+        Some((resolved_url, excerpt)) => json!({
+            "timeline_check": extract_and_annotate_dates(&excerpt),
+            "url": resolved_url,
+            "content_excerpt": excerpt
+        })
+        .to_string(),
+        None => json!({ "error": "Could not open or extract readable content from that webpage." })
+            .to_string(),
+    }
 }
 
 fn remove_tag_blocks(html: &str, tag: &str) -> String {
@@ -2990,7 +2904,7 @@ async fn run_currency_conversion(
 
     if !resp.status().is_success() {
         return json!({
-            "error": format!("Unsupported currency code ({from} or {to}). Use 3-letter ISO codes like USD, INR, EUR, GBP, JPY.")
+            "error": format!("Unsupported currency code ({from} or {to}). Use 3-letter ISO 4217 codes.")
         })
         .to_string();
     }
@@ -3052,6 +2966,7 @@ fn run_unit_conversion(value: f64, from_raw: &str, to_raw: &str) -> String {
 
     let factor = |u: &str| -> Option<(&'static str, f64)> {
         match u {
+            // Length (base: meters)
             "m" => Some(("length", 1.0)),
             "km" => Some(("length", 1000.0)),
             "cm" => Some(("length", 0.01)),
@@ -3060,11 +2975,13 @@ fn run_unit_conversion(value: f64, from_raw: &str, to_raw: &str) -> String {
             "yd" => Some(("length", 0.9144)),
             "ft" => Some(("length", 0.3048)),
             "in" => Some(("length", 0.0254)),
+            // Mass/Weight (base: grams)
             "g" => Some(("weight", 1.0)),
             "kg" => Some(("weight", 1000.0)),
             "mg" => Some(("weight", 0.001)),
             "lb" => Some(("weight", 453.59237)),
             "oz" => Some(("weight", 28.349523)),
+            // Volume (base: ml)
             "ml" => Some(("volume", 1.0)),
             "l" => Some(("volume", 1000.0)),
             "gal" => Some(("volume", 3785.4118)),
@@ -3072,9 +2989,26 @@ fn run_unit_conversion(value: f64, from_raw: &str, to_raw: &str) -> String {
             "tbsp" => Some(("volume", 14.786765)),
             "tsp" => Some(("volume", 4.9289216)),
             "fl_oz" => Some(("volume", 29.57353)),
+            // Speed (base: km/h)
             "kmh" => Some(("speed", 1.0)),
             "mph" => Some(("speed", 1.609344)),
             "ms" => Some(("speed", 3.6)),
+            // Area (base: sq meters)
+            "sqm" => Some(("area", 1.0)),
+            "sqft" => Some(("area", 0.09290304)),
+            "acre" => Some(("area", 4046.8564)),
+            "hectare" => Some(("area", 10_000.0)),
+            // Digital storage (base: bytes, decimal SI/IEC common)
+            "b" => Some(("data", 1.0)),
+            "kb" => Some(("data", 1024.0)),
+            "mb" => Some(("data", 1_048_576.0)),
+            "gb" => Some(("data", 1_073_741_824.0)),
+            "tb" => Some(("data", 1_099_511_627_776.0)),
+            // Time (base: seconds)
+            "sec" => Some(("time", 1.0)),
+            "min" => Some(("time", 60.0)),
+            "hr" => Some(("time", 3600.0)),
+            "day" => Some(("time", 86_400.0)),
             _ => None,
         }
     };
@@ -3113,7 +3047,7 @@ fn canonical_unit(raw: &str) -> &'static str {
         "ft" | "foot" | "feet" => "ft",
         "in" | "inch" | "inches" => "in",
         "kg" | "kilogram" | "kilograms" | "kilo" | "kilos" => "kg",
-        "g" | "gram" | "grams" | "g",
+        "g" | "gram" | "grams" => "g",
         "mg" | "milligram" | "milligrams" => "mg",
         "lb" | "lbs" | "pound" | "pounds" => "lb",
         "oz" | "ounce" | "ounces" => "oz",
@@ -3127,6 +3061,19 @@ fn canonical_unit(raw: &str) -> &'static str {
         "kmh" | "km/h" | "kph" => "kmh",
         "mph" | "mi/h" => "mph",
         "ms" | "m/s" => "ms",
+        "sqm" | "sq m" | "m2" | "m^2" | "square meter" | "square meters" => "sqm",
+        "sqft" | "sq ft" | "ft2" | "ft^2" | "square foot" | "square feet" => "sqft",
+        "acre" | "acres" => "acre",
+        "hectare" | "hectares" | "ha" => "hectare",
+        "b" | "byte" | "bytes" => "b",
+        "kb" | "kilobyte" | "kilobytes" => "kb",
+        "mb" | "megabyte" | "megabytes" => "mb",
+        "gb" | "gigabyte" | "gigabytes" => "gb",
+        "tb" | "terabyte" | "terabytes" => "tb",
+        "sec" | "s" | "secs" | "second" | "seconds" => "sec",
+        "min" | "mins" | "minute" | "minutes" => "min",
+        "hr" | "hrs" | "h" | "hour" | "hours" => "hr",
+        "day" | "days" | "d" => "day",
         _ => "unknown",
     }
 }
@@ -3294,7 +3241,7 @@ fn describe_wmo_code(code: i64) -> &'static str {
     }
 }
 
-// ---------------- URL, HTML & MATH UTILITIES ----------------
+// ---------------- 8. URL, HTML & EXPRESSION EVALUATOR UTILITIES ----------------
 
 fn truncate_str_safe(s: &str, max_chars: usize) -> &str {
     match s.char_indices().nth(max_chars) {
