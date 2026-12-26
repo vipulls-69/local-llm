@@ -2,17 +2,13 @@ export type ServerStatus = "stopped" | "starting" | "ready" | "sleeping" | "erro
 
 export interface AppBootstrap {
   model_ready: boolean;
-  model_id: string;
-  display_name: string;
   total_bytes: number;
   downloaded_bytes: number;
   server_status: ServerStatus;
-  port: number | null;
   last_error: string | null;
 }
 
 export interface DownloadProgressPayload {
-  file: string;
   downloaded: number;
   total: number;
   speed_bps: number;
@@ -22,7 +18,6 @@ export interface DownloadProgressPayload {
 
 export interface SidecarStatusPayload {
   status: ServerStatus;
-  port: number | null;
   message?: string | null;
 }
 
@@ -33,8 +28,27 @@ export interface ChatStreamPayload {
   error?: string | null;
 }
 
+export interface ToolActivityPayload {
+  request_id: string;
+  step_id: string;
+  label: string;
+  status: "running" | "done";
+}
+
+export interface ToolStep {
+  stepId: string;
+  label: string;
+  status: "running" | "done";
+}
+
+export interface FriendlyError {
+  summary: string;
+  detail: string;
+}
+
 export interface UiChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  toolSteps?: ToolStep[];
 }
