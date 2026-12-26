@@ -934,6 +934,50 @@ async fn stop_chat_stream(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn get_lists_and_notes(app: AppHandle) -> Result<tools::ListsAndNotesSnapshot, String> {
+    tools::get_lists_and_notes_snapshot(&app).await
+}
+
+#[tauri::command]
+async fn add_user_task(
+    app: AppHandle,
+    task: String,
+    category: String,
+) -> Result<tools::ListsAndNotesSnapshot, String> {
+    tools::ui_add_task(&app, &task, &category).await
+}
+
+#[tauri::command]
+async fn toggle_user_task(app: AppHandle, id: u64) -> Result<tools::ListsAndNotesSnapshot, String> {
+    tools::ui_toggle_task(&app, id).await
+}
+
+#[tauri::command]
+async fn delete_user_task(app: AppHandle, id: u64) -> Result<tools::ListsAndNotesSnapshot, String> {
+    tools::ui_delete_task(&app, id).await
+}
+
+#[tauri::command]
+async fn clear_completed_user_tasks(
+    app: AppHandle,
+) -> Result<tools::ListsAndNotesSnapshot, String> {
+    tools::ui_clear_completed_tasks(&app).await
+}
+
+#[tauri::command]
+async fn add_user_note(
+    app: AppHandle,
+    content: String,
+) -> Result<tools::ListsAndNotesSnapshot, String> {
+    tools::ui_add_note(&app, &content).await
+}
+
+#[tauri::command]
+async fn delete_user_note(app: AppHandle, id: u64) -> Result<tools::ListsAndNotesSnapshot, String> {
+    tools::ui_delete_note(&app, id).await
+}
+
+#[tauri::command]
 async fn list_chat_threads(app: AppHandle) -> Result<Vec<threads::ChatThreadSummary>, String> {
     threads::list_threads(&app).await
 }
