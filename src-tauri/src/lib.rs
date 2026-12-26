@@ -15,22 +15,15 @@ use tauri_plugin_shell::ShellExt;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
+use tools::ResearchBlock;
 
 const REMOTE_MANIFEST_URL: Option<&str> = None;
 const PREFERRED_PORT: u16 = 38080;
 const IDLE_UNLOAD_SECS: u64 = 180;
 const CHUNK_TIMEOUT_SECS: u64 = 30;
 const MAX_TOOL_ROUNDS: usize = 4;
-
-const ASSISTANT_SYSTEM_PROMPT: &str = "\
-You are a warm, clear, everyday personal assistant running privately on the user's computer. \
-Keep answers friendly, practical, and free of technical AI jargon. \
-Use your available tools whenever helpful: \
-- Call get_current_datetime for any question involving today's date, current time, day of the week, or upcoming dates. \
-- Call calculate_math for arithmetic, percentages, tips, budgets, or exponents instead of guessing mental math. \
-- Call manage_notes when the user asks you to remember something, save a reminder, or check their saved notes. \
-- Call get_weather or search_reference when available for live weather or factual lookups. \
-Once a tool returns information, answer naturally in plain language without mentioning internal tool names or JSON.";
+const MIN_CONTEXT_WINDOW: u32 = 16384;
+const MAX_HISTORY_MESSAGES: usize = 20;
 
 const DEFAULT_MANIFEST_JSON: &str = r#"{
   "version": "2026.12",
@@ -38,7 +31,7 @@ const DEFAULT_MANIFEST_JSON: &str = r#"{
     "default": {
       "model_id": "gemma-4-e2b-it-q4_0",
       "display_name": "Personal Assistant",
-      "context_cap": 8192,
+      "context_cap": 16384,
       "files": [
         {
           "name": "gemma-4-E2B-it-Q4_0.gguf",
@@ -86,13 +79,13 @@ pub struct DownloadProgressPayload {
     pub downloaded: u64,
     pub total: u64,
     pub speed_bps: u64,
-    pub status: String, // "downloading" | "verifying" | "paused" | "ready" | "error"
+    pub status: String,
     pub message: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
 pub struct SidecarStatusPayload {
-    pub status: String, // "stopped" | "starting" | "ready" | "sleeping" | "error"
+    pub status: String,
     pub message: Option<String>,
 }
 
@@ -115,7 +108,7 @@ pub struct ToolActivityPayload {
     pub request_id: String,
     pub step_id: String,
     pub label: String,
-    pub status: String, // "running" | "done"
+    pub status: String,
 }
 
 #[derive(Default)]
@@ -125,7 +118,33 @@ struct ToolCallAccum {
     arguments: String,
 }
 
-/// Filters out Gemma 4 internal thought/tool control blocks so raw tokens do not leak into chat bubbles.
+#[derive(Default)]
+pub struct SessionMemory {
+    pub active_topic: Option<String>,
+    pub research_blocks: VecDeque<ResearchBlock>,
+}
+
+impl SessionMemory {
+    fn clear(&mut self) {
+        self.active_topic = None;
+        self.research_blocks.clear();
+    }
+
+    fn record_research(&mut self, topic: String, query: String, summary: String) {
+        // Replace existing entry with the same query, or keep the 3 most recent lookups
+        self.research_blocks
+            .retain(|b| !b.query.eq_ignore_ascii_case(&query));
+        if self.research_blocks.len() >= 3 {
+            self.research_blocks.pop_front();
+        }
+        self.research_blocks.push_back(ResearchBlock {
+            topic,
+            query,
+            summary,
+        });
+    }
+}
+
 #[derive(Default)]
 struct ContentSanitizer {
     buf: String,
@@ -169,7 +188,6 @@ impl ContentSanitizer {
                 }
             }
 
-            // Hold back a short trailing prefix if it might be the start of a Gemma control tag
             let hold_from = self.buf.rfind('<').and_then(|pos| {
                 let tail = &self.buf[pos..];
                 if tail.len() <= 12
@@ -218,6 +236,7 @@ pub struct ProcessSlot {
 
 pub struct AppState {
     pub process: Arc<StdMutex<ProcessSlot>>,
+    pub session_memory: Arc<StdMutex<SessionMemory>>,
     pub start_lock: Arc<AsyncMutex<()>>,
     pub is_downloading: Arc<AtomicBool>,
     pub download_cancel: Arc<AtomicBool>,
@@ -310,6 +329,51 @@ async fn resolve_profile(app: &AppHandle, http: &reqwest::Client) -> Result<Mode
     let fallback: Manifest = serde_json::from_str(DEFAULT_MANIFEST_JSON)
         .map_err(|e| format!("Invalid configuration JSON: {e}"))?;
     select_profile_from_manifest(&fallback)
+}
+
+/// Ensures clean alternating `user` -> `assistant` -> `user` turns for Gemma's Jinja template
+/// and trims very long threads on a clean `user` boundary.
+fn normalize_chat_history(raw: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut cleaned: Vec<ChatMessage> = Vec::with_capacity(raw.len());
+
+    for msg in raw {
+        let text = msg.content.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let role = if msg.role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+
+        if cleaned.is_empty() && role != "user" {
+            continue;
+        }
+
+        if let Some(prev) = cleaned.last_mut() {
+            if prev.role == role {
+                prev.content.push_str("\n\n");
+                prev.content.push_str(text);
+                continue;
+            }
+        }
+
+        cleaned.push(ChatMessage {
+            role: role.to_string(),
+            content: text.to_string(),
+        });
+    }
+
+    if cleaned.len() > MAX_HISTORY_MESSAGES {
+        let mut start = cleaned.len() - MAX_HISTORY_MESSAGES;
+        while start < cleaned.len() && cleaned[start].role != "user" {
+            start += 1;
+        }
+        cleaned.drain(..start);
+    }
+
+    cleaned
 }
 
 async fn sha256_file_streaming(
@@ -440,9 +504,11 @@ async fn start_sidecar_and_wait(
     emit_sidecar_status(app, "starting", None);
 
     let model_arg = weight_path.to_string_lossy().to_string();
-    let ctx_arg = profile.context_cap.to_string();
+    let effective_ctx = profile.context_cap.max(MIN_CONTEXT_WINDOW);
+    let ctx_arg = effective_ctx.to_string();
     let port_arg = port.to_string();
 
+    // `-np 1` dedicates the full 16,384-token context window to this single desktop user
     let sidecar_cmd = app
         .shell()
         .sidecar("llama-server")
@@ -460,6 +526,8 @@ async fn start_sidecar_and_wait(
             &model_arg,
             "-c",
             &ctx_arg,
+            "-np",
+            "1",
             "-ngl",
             "99",
             "--jinja",
@@ -865,6 +933,14 @@ async fn stop_chat_stream(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn clear_chat_memory(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(mut mem) = state.session_memory.lock() {
+        mem.clear();
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn send_chat_stream(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -873,6 +949,18 @@ async fn send_chat_stream(
     allow_online_tools: bool,
 ) -> Result<(), String> {
     state.chat_cancel.store(false, Ordering::SeqCst);
+    let clean_history = normalize_chat_history(&messages);
+    if clean_history.is_empty() {
+        return Err("Message cannot be empty.".into());
+    }
+
+    // Reset session memory automatically if this is the very first turn of a new conversation
+    if clean_history.len() == 1 {
+        if let Ok(mut mem) = state.session_memory.lock() {
+            mem.clear();
+        }
+    }
+
     let profile = resolve_profile(&app, &state.http).await?;
     let port = start_sidecar_and_wait(&app, &state, &profile).await?;
 
@@ -882,26 +970,32 @@ async fn send_chat_stream(
         process: state.process.clone(),
     };
 
-    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
-    let tool_defs = tools::tool_definitions(allow_online_tools);
+    // 1. Infer active conversation topic across prior turns and snapshot existing research
+    let (active_topic, existing_research) = {
+        let mut mem = state
+            .session_memory
+            .lock()
+            .map_err(|_| "Session memory lock error")?;
+        let inferred = tools::infer_active_topic(&clean_history, mem.active_topic.as_deref());
+        if inferred.is_some() {
+            mem.active_topic = inferred.clone();
+        }
+        let snapshot: Vec<ResearchBlock> = mem.research_blocks.iter().cloned().collect();
+        (mem.active_topic.clone(), snapshot)
+    };
 
-let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len() + 6);
-    api_messages.push(serde_json::json!({
-        "role": "system",
-        "content": tools::build_system_prompt(allow_online_tools)
-    }));
-
-    // Run proactive web/Wikipedia/news lookup BEFORE building the final user turn so the
-    // present-day clock anchor and verified timeline facts sit directly inside the final user message
-    // (rather than a trailing "system" turn that Gemma's Jinja template can drop).
-    let last_user_idx = messages.iter().rposition(|m| m.role == "user");
-    let mut prefetched_facts: Option<String> = None;
-
+    // 2. Run contextual proactive web lookup if needed (resolving pronouns against `active_topic`)
+    let has_prior_turns = clean_history.len() > 1;
     if allow_online_tools {
-        if let Some(idx) = last_user_idx {
-            if let Some(auto_query) = tools::detect_proactive_web_query(&messages[idx].content) {
+        if let Some(last_user) = clean_history.iter().rev().find(|m| m.role == "user") {
+            if let Some(resolved_query) = tools::plan_proactive_web_query(
+                &last_user.content,
+                has_prior_turns,
+                active_topic.as_deref(),
+                &existing_research,
+            ) {
                 let step_id = "auto_web_prefetch".to_string();
-                let args_val = serde_json::json!({ "query": auto_query });
+                let args_val = serde_json::json!({ "query": resolved_query });
 
                 let _ = app.emit(
                     "chat-tool-activity",
@@ -913,7 +1007,7 @@ let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len()
                     },
                 );
 
-                let live_facts = tools::run_web_search(&state.http, &auto_query).await;
+                let live_summary = tools::run_web_search(&state.http, &resolved_query).await;
 
                 let _ = app.emit(
                     "chat-tool-activity",
@@ -925,26 +1019,43 @@ let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len()
                     },
                 );
 
-                prefetched_facts = Some(live_facts);
+                let topic_for_block = active_topic
+                    .clone()
+                    .unwrap_or_else(|| resolved_query.clone());
+                if let Ok(mut mem) = state.session_memory.lock() {
+                    mem.record_research(topic_for_block, resolved_query, live_summary);
+                }
             }
         }
     }
 
-    for (idx, m) in messages.iter().enumerate() {
-        if Some(idx) == last_user_idx {
-            api_messages.push(serde_json::json!({
-                "role": "user",
-                "content": tools::build_user_turn_payload(&m.content, prefetched_facts.as_deref())
-            }));
-        } else {
-            api_messages.push(serde_json::json!({
-                "role": m.role,
-                "content": m.content
-            }));
-        }
-    }
+    // 3. Build messages[0] (system) with updated research blocks, while keeping messages[1..]
+    // 100% pure, unmodified user/assistant dialogue turns for seamless multi-turn continuity!
+    let updated_research: Vec<ResearchBlock> = state
+        .session_memory
+        .lock()
+        .map(|m| m.research_blocks.iter().cloned().collect())
+        .unwrap_or_default();
 
-  
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let tool_defs = tools::tool_definitions(allow_online_tools);
+
+    let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(clean_history.len() + 6);
+    api_messages.push(serde_json::json!({
+        "role": "system",
+        "content": tools::build_system_prompt(
+            allow_online_tools,
+            active_topic.as_deref(),
+            &updated_research
+        )
+    }));
+
+    for m in &clean_history {
+        api_messages.push(serde_json::json!({
+            "role": m.role,
+            "content": m.content
+        }));
+    }
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if state.chat_cancel.load(Ordering::SeqCst) {
@@ -967,14 +1078,14 @@ let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len()
                 "tools": tool_defs,
                 "tool_choice": "auto",
                 "stream": true,
-                "temperature": 0.4,
+                "temperature": 0.3,
                 "top_p": 0.95
             })
         } else {
             serde_json::json!({
                 "messages": api_messages,
                 "stream": true,
-                "temperature": 0.6,
+                "temperature": 0.4,
                 "top_p": 0.95
             })
         };
@@ -1091,7 +1202,6 @@ let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len()
             );
         }
 
-        // No tools requested — final answer has finished streaming
         if tool_calls_map.is_empty() {
             let _ = app.emit(
                 "chat-stream",
@@ -1105,7 +1215,6 @@ let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len()
             return Ok(());
         }
 
-        // Build OpenAI assistant tool_calls history message with distinct IDs per index
         let mut assistant_tool_calls = Vec::with_capacity(tool_calls_map.len());
         let mut resolved_calls = Vec::with_capacity(tool_calls_map.len());
 
@@ -1115,10 +1224,25 @@ let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len()
             }
             let unique_id = format!("call_r{round}_i{idx}");
             let cleaned_args_str = accum.arguments.replace("<|\"|>", "");
-            let parsed_args: serde_json::Value = serde_json::from_str(&cleaned_args_str)
+            let mut parsed_args: serde_json::Value = serde_json::from_str(&cleaned_args_str)
                 .unwrap_or_else(|_| serde_json::json!({}));
-            let normalized_args_str = parsed_args.to_string();
 
+            // Rewrite pronoun-only model tool queries so UI badge and lookup both include the topic
+            if matches!(accum.name.as_str(), "web_search" | "search_reference") {
+                if let Some(q) = parsed_args["query"].as_str() {
+                    parsed_args["query"] = serde_json::Value::String(
+                        tools::contextualize_tool_query(q, active_topic.as_deref()),
+                    );
+                }
+            } else if accum.name == "get_latest_news" {
+                if let Some(t) = parsed_args["topic"].as_str() {
+                    parsed_args["topic"] = serde_json::Value::String(
+                        tools::contextualize_tool_query(t, active_topic.as_deref()),
+                    );
+                }
+            }
+
+            let normalized_args_str = parsed_args.to_string();
             assistant_tool_calls.push(serde_json::json!({
                 "id": unique_id,
                 "type": "function",
@@ -1149,7 +1273,6 @@ let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len()
             "tool_calls": assistant_tool_calls
         }));
 
-        // Execute each requested tool and report plain-English progress to the UI
         for (call_id, fn_name, args_val) in resolved_calls {
             let _ = app.emit(
                 "chat-tool-activity",
@@ -1161,7 +1284,29 @@ let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len()
                 },
             );
 
-            let tool_output = tools::execute_tool(&app, &state.http, &fn_name, &args_val).await;
+            let tool_output = tools::execute_tool(
+                &app,
+                &state.http,
+                &fn_name,
+                &args_val,
+                active_topic.as_deref(),
+            )
+            .await;
+
+            // Cache model-initiated web/news lookups so follow-up turns remember them too
+            if matches!(fn_name.as_str(), "web_search" | "search_reference" | "get_latest_news") {
+                let q = args_val["query"]
+                    .as_str()
+                    .or_else(|| args_val["topic"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let topic_for_block = active_topic.clone().unwrap_or_else(|| q.clone());
+                if !q.is_empty() {
+                    if let Ok(mut mem) = state.session_memory.lock() {
+                        mem.record_research(topic_for_block, q, tool_output.clone());
+                    }
+                }
+            }
 
             let _ = app.emit(
                 "chat-tool-activity",
@@ -1211,7 +1356,7 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
 pub fn build_app() -> tauri::App {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("PersonalAssistantDesktop/0.2.0")
+        .user_agent("PersonalAssistantDesktop/0.3.0")
         .build()
         .expect("Failed to construct HTTP client");
 
@@ -1223,6 +1368,7 @@ pub fn build_app() -> tauri::App {
         recent_logs: VecDeque::with_capacity(30),
         last_error: None,
     }));
+    let session_memory = Arc::new(StdMutex::new(SessionMemory::default()));
     let active_streams = Arc::new(AtomicUsize::new(0));
     let shutting_down = Arc::new(AtomicBool::new(false));
 
@@ -1232,6 +1378,7 @@ pub fn build_app() -> tauri::App {
 
     let app_state = AppState {
         process,
+        session_memory,
         start_lock: Arc::new(AsyncMutex::new(())),
         is_downloading: Arc::new(AtomicBool::new(false)),
         download_cancel: Arc::new(AtomicBool::new(false)),
@@ -1298,7 +1445,8 @@ pub fn build_app() -> tauri::App {
             cancel_download,
             ensure_sidecar_running,
             send_chat_stream,
-            stop_chat_stream
+            stop_chat_stream,
+            clear_chat_memory
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
