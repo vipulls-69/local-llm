@@ -1,6 +1,7 @@
-use chrono::{Local, Utc};
+use chrono::{Datelike, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -22,49 +23,72 @@ struct TodoItem {
     created_at: String,
 }
 
-/// Builds the dynamic system prompt with today's live clock so the model immediately knows
-/// its pretraining cutoff is older than today and must use tools for current/specific facts.
+/// Top-level system prompt placed at messages[0].
 pub fn build_system_prompt(allow_online: bool) -> String {
     let now = Local::now();
-    let today = now.format("%A, %B %d, %Y").to_string();
+    let today_human = now.format("%A, %B %d, %Y").to_string();
+    let today_iso = now.format("%Y-%m-%d").to_string();
     let time_now = now.format("%I:%M %p (%:z)").to_string();
 
     let online_rules = if allow_online {
-        "- MANDATORY WEB LOOKUP: Your built-in training memory is outdated and incomplete for exact dates. \
-Whenever the user asks about ANY movie, TV show, game, product, release date, schedule, celebrity, company, \
-sporting event, price, current event, or specific factual topic, you MUST call `web_search` (or `get_latest_news` for recent headlines) \
-BEFORE answering — even if you think you already know the year or answer.\n\
-- If the user includes an http:// or https:// link, call `read_webpage` to read it.\n\
-- For currency conversions (like USD to INR or EUR), call `convert_currency`.\n\
-- For English word meanings or synonyms, call `define_word`.\n\
-- For weather in any city, call `get_weather`."
+        "- MANDATORY WEB LOOKUP: Your built-in training memory is frozen in the past. \
+Whenever the user asks about ANY video game, movie, TV show, product, release/launch date, celebrity, company, \
+sporting event, award, price, or current event, call `web_search` (or `get_latest_news`) BEFORE answering.\n\
+- If the user pastes an http:// or https:// link, call `read_webpage`.\n\
+- For live currency rates, call `convert_currency`. For dictionary meanings, call `define_word`. For weather, call `get_weather`."
     } else {
-        "- Web lookup is currently turned OFF by the user. Answer using offline tools and clearly mention if an exact live date or price requires turning Web Lookup back on."
+        "- Web lookup is currently turned OFF by the user. Use offline tools and note when confirming a recent event requires turning Web Lookup back on."
     };
 
     format!(
-        "You are a warm, helpful, everyday personal assistant running privately on the user's computer.\n\
-Current local date: {today}. Current local time: {time_now}.\n\
-Guidelines:\n\
-- Write in clear, natural, everyday language without technical AI jargon, internal tool names, or raw JSON.\n\
-- When a tool gives you exact dates (such as theatrical release dates by country), numbers, or prices, include those exact dates and details in your reply instead of vague years.\n\
-- Call `calculate_math` for arithmetic, percentages, discounts, tips, EMI/interest, or bill splits.\n\
-- Call `convert_units` for measurements (weight, height/length, temperature, cooking volume, speed).\n\
-- Call `manage_tasks` for to-do items, shopping/grocery lists, or action checklists, and `manage_notes` for general personal facts/reminders.\n\
-{online_rules}"
+        "You are a warm, clear, everyday personal assistant running privately on the user's computer.\n\
+PRESENT-DAY CLOCK: Today is {today_human} ({today_iso}), local time {time_now}.\n\
+CRITICAL PRESENT-DAY TENSE RULE:\n\
+- You live TODAY ({today_human}), NOT at your training cutoff.\n\
+- Any date earlier than {today_iso} (including earlier months and days in {}) is ALREADY IN THE PAST. \
+Older web pages often say 'will launch', 'is set to release', or 'launches tomorrow' because they were written before the date arrived. \
+When `timeline_check_relative_to_today` marks a date as IN THE PAST, you MUST rewrite your answer in PAST TENSE ('launched on', 'was released on', 'came out on') unless newer news headlines state it was delayed to a future date after {today_iso}.\n\
+- Only use future tense ('will launch', 'is set to release') for dates strictly AFTER {today_iso}.\n\
+- Write naturally without mentioning internal tool names, JSON, or system rules.\n\
+- Call `calculate_math` for arithmetic/percentages, `convert_units` for measurements, `manage_tasks` for checklists, and `manage_notes` for reminders.\n\
+{online_rules}",
+        now.year()
     )
 }
 
-/// Heuristic safety net: detects prompts where a small 2B model tends to guess from stale memory
-/// instead of calling `web_search` on its own. Returns a clean search query when auto-prefetch helps.
+/// Formats the final user message sent to llama-server so Gemma's Jinja template keeps the
+/// live clock cutoff (and any pre-fetched web facts) right in the model's immediate attention window.
+pub fn build_user_turn_payload(user_content: &str, prefetched_web_json: Option<&str>) -> String {
+    let now = Local::now();
+    let today_human = now.format("%A, %B %d, %Y").to_string();
+    let today_iso = now.format("%Y-%m-%d").to_string();
+    let time_now = now.format("%I:%M %p").to_string();
+
+    match prefetched_web_json {
+        Some(facts) => format!(
+            "[Current Clock: {today_human} ({today_iso}), {time_now}]\n\
+[Tense Reminder: Every date before {today_iso} is ALREADY IN THE PAST — convert old pre-release 'will launch' / 'set to launch' wording into PAST TENSE ('launched on', 'was released on'). Only use future tense for dates after {today_iso}.]\n\
+[Verified Live Web, Wikipedia & News Context]\n\
+{facts}\n\n\
+User question: {user_content}"
+        ),
+        None => format!(
+            "[Current Clock: {today_human} ({today_iso}), {time_now} — treat all dates before {today_iso} as in the past]\n\
+User question: {user_content}"
+        ),
+    }
+}
+
+/// Detects factual, release/launch, news, and entity questions where a 2B model would otherwise
+/// rely on stale pretraining memory.
 pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
     let trimmed = user_text.trim();
-    if trimmed.len() < 4 || trimmed.len() > 260 {
+    if trimmed.len() < 3 || trimmed.len() > 280 {
         return None;
     }
     let lower = trimmed.to_lowercase();
 
-    // Skip obvious offline-only requests (notes, tasks, pure math, casual greetings, writing/editing)
+    // Keep offline tools and conversational tasks instant and local
     let offline_prefixes = [
         "hi",
         "hello",
@@ -72,14 +96,29 @@ pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
         "thanks",
         "thank you",
         "good morning",
+        "good afternoon",
         "good evening",
+        "my name is",
         "remember ",
         "save a note",
         "add to my ",
+        "check my notes",
+        "show my notes",
+        "show my tasks",
         "my todo",
         "my to-do",
         "my shopping",
         "my notes",
+        "split ",
+        "calculate ",
+        "convert ",
+        "what time",
+        "what's the time",
+        "what is today's date",
+        "what day is today",
+        "weather in ",
+        "what's the weather",
+        "what is the weather",
         "rewrite ",
         "translate ",
         "summarize this:",
@@ -87,41 +126,63 @@ pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
         "write an email",
         "draft a ",
     ];
-    if offline_prefixes.iter().any(|p| lower == *p || lower.starts_with(p)) {
+    if offline_prefixes
+        .iter()
+        .any(|p| lower == *p || lower.starts_with(p))
+    {
         return None;
     }
     if lower.contains("http://") || lower.contains("https://") {
-        return None; // Handled by read_webpage
+        return None;
     }
 
-    // High-signal factual / recency phrases that small models frequently hallucinate or answer vaguely
     let web_triggers = [
-        "release date",
-        "when does ",
-        "when did ",
-        "when is ",
+        "launch",
+        "launched",
+        "release",
+        "released",
         "coming out",
         "came out",
+        "come out",
+        "out yet",
+        "out now",
+        "delayed",
+        "announced",
+        "when does ",
+        "when did ",
+        "when was ",
+        "when is ",
+        "when ",
+        "did ",
+        "has ",
         "box office",
         "cast of",
         "trailer",
+        "game",
+        "gta",
+        "ps5",
+        "xbox",
+        "nintendo",
+        "switch 2",
         "movie",
         "film",
         "episode",
         "season ",
+        "album",
+        "iphone",
+        "macbook",
         "latest ",
-        "news ",
+        "news",
         "update on",
         "current price",
         "stock price",
         "who won",
+        "winner",
+        "game awards",
         "score of",
-        "who is the ceo",
-        "who is the president",
-        "who is the prime minister",
+        "who is the ",
         "tell me about ",
-        "what happened to ",
-        "what happened in ",
+        "what happened",
         "specs of ",
         "review of ",
         "look up ",
@@ -130,32 +191,44 @@ pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
 
     let matched_trigger = web_triggers.iter().any(|kw| lower.contains(kw));
 
-    // Also catch short entity questions with capitalized Proper Nouns (e.g., "Avengers Doomsday?", "What is Avengers Doomsday?")
-    let proper_noun_words = trimmed
-        .split_whitespace()
-        .skip(1)
-        .filter(|w| {
-            w.chars()
+    // Catch capitalized entities, acronyms (GTA, IPL, NBA), or years (2024..2030) in questions
+    let has_entity_or_year = trimmed.split_whitespace().enumerate().any(|(idx, w)| {
+        let clean = w.trim_matches(|c: char| !c.is_alphanumeric());
+        if clean.is_empty() {
+            return false;
+        }
+        let is_year = clean.len() == 4
+            && clean.bytes().all(|b| b.is_ascii_digit())
+            && (clean.starts_with("202") || clean.starts_with("203"));
+        let is_acronym = clean.len() >= 2
+            && clean.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2
+            && clean
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .all(|c| c.is_ascii_uppercase());
+        let is_proper_after_first = idx > 0
+            && clean
+                .chars()
                 .next()
                 .map(|c| c.is_ascii_uppercase())
-                .unwrap_or(false)
-        })
-        .count();
+                .unwrap_or(false);
+        is_year || is_acronym || is_proper_after_first
+    });
 
-    let entity_question = (lower.starts_with("what is ")
-        || lower.starts_with("who is ")
-        || lower.starts_with("where is ")
-        || lower.starts_with("is "))
-        && proper_noun_words >= 1;
+    let question_like = trimmed.ends_with('?')
+        || ["what ", "who ", "where ", "when ", "is ", "are ", "was ", "did ", "has "]
+            .iter()
+            .any(|q| lower.starts_with(q));
 
-    if !matched_trigger && !entity_question {
+    if !matched_trigger && !(question_like && has_entity_or_year) {
         return None;
     }
 
-    // Strip conversational filler to form a crisp search query
     let mut query = trimmed
-        .trim_matches(|c: char| c == '?' || c == '.' || c == '!')
+        .trim_matches(|c: char| matches!(c, '?' | '.' | '!'))
+        .trim()
         .to_string();
+
     for prefix in [
         "can you tell me about ",
         "could you tell me about ",
@@ -168,27 +241,213 @@ pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
         "do you know when ",
         "do you know ",
     ] {
-        if query.to_lowercase().starts_with(prefix) {
+        if query
+            .get(..prefix.len())
+            .map(|s| s.eq_ignore_ascii_case(prefix))
+            .unwrap_or(false)
+        {
             query = query[prefix.len()..].trim().to_string();
             break;
         }
     }
 
-    if query.len() >= 3 {
+    if query.len() >= 2 {
         Some(query)
     } else {
         None
     }
 }
 
-/// OpenAI-compatible function schemas passed to llama-server.
+/// Strips conversational filler and launch/question verbs so Wikipedia `srsearch` resolves
+/// core titles accurately (e.g., "when GTA 6 launched" -> "GTA 6" -> "Grand Theft Auto VI").
+fn extract_wikipedia_entity_query(raw_query: &str) -> String {
+    let stopwords = [
+        "when", "what", "who", "where", "which", "how", "why", "did", "does", "do", "was", "were",
+        "is", "are", "has", "have", "had", "will", "would", "can", "could", "launch", "launched",
+        "launches", "launching", "release", "released", "releases", "releasing", "date", "time",
+        "come", "came", "coming", "out", "yet", "now", "already", "happen", "happened", "tell",
+        "me", "about", "the", "a", "an", "in", "on", "for", "of", "to", "its", "exact", "official",
+        "theaters", "theatres", "console", "consoles", "latest", "status", "update",
+    ];
+
+    let kept: Vec<&str> = raw_query
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, '?' | '.' | '!' | ',' | '"' | '\'')))
+        .filter(|w| !w.is_empty())
+        .filter(|w| !stopwords.iter().any(|sw| w.eq_ignore_ascii_case(sw)))
+        .collect();
+
+    let joined = kept.join(" ");
+    if joined.len() >= 2 {
+        joined
+    } else {
+        raw_query.trim().to_string()
+    }
+}
+
+// ---------------- RUST CHRONO DATE-TENSE ANALYZER ----------------
+
+/// Scans retrieved web/Wikipedia/news text for concrete dates and compares each date against
+/// `Local::now().date_naive()` so small local models don't parrot stale "will launch" phrasing.
+fn extract_and_annotate_dates(text: &str) -> Vec<String> {
+    let today = Local::now().date_naive();
+    let tokens: Vec<&str> = text
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | '|' | '(' | ')' | '[' | ']' | '"' | '\'' | '/')
+        })
+        .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
+        .filter(|w| !w.is_empty())
+        .collect();
+
+    let mut exact_dates = BTreeSet::new();
+    let mut month_years = BTreeSet::new();
+
+    // 1. ISO YYYY-MM-DD tokens
+    for &tok in &tokens {
+        if tok.len() == 10 && tok.as_bytes()[4] == b'-' && tok.as_bytes()[7] == b'-' {
+            if let Ok(d) = NaiveDate::parse_from_str(tok, "%Y-%m-%d") {
+                if (today.year() - 4..=today.year() + 5).contains(&d.year()) {
+                    exact_dates.insert(d);
+                }
+            }
+        }
+    }
+
+    // 2. "Month DD YYYY" and "DD Month YYYY"
+    for w in tokens.windows(3) {
+        if let (Some(m), Some(d), Some(y)) = (
+            parse_month_name(w[0]),
+            parse_day_number(w[1]),
+            parse_year_number(w[2]),
+        ) {
+            if let Some(date) = NaiveDate::from_ymd_opt(y, m, d) {
+                if (today.year() - 4..=today.year() + 5).contains(&date.year()) {
+                    exact_dates.insert(date);
+                }
+            }
+        } else if let (Some(d), Some(m), Some(y)) = (
+            parse_day_number(w[0]),
+            parse_month_name(w[1]),
+            parse_year_number(w[2]),
+        ) {
+            if let Some(date) = NaiveDate::from_ymd_opt(y, m, d) {
+                if (today.year() - 4..=today.year() + 5).contains(&date.year()) {
+                    exact_dates.insert(date);
+                }
+            }
+        }
+    }
+
+    // 3. "Month YYYY" when no exact day was provided for that month
+    for w in tokens.windows(2) {
+        if let (Some(m), Some(y)) = (parse_month_name(w[0]), parse_year_number(w[1])) {
+            if (today.year() - 3..=today.year() + 5).contains(&y) {
+                month_years.insert((y, m));
+            }
+        }
+    }
+
+    let mut notes = Vec::new();
+    let today_iso = today.format("%Y-%m-%d").to_string();
+
+    for date in exact_dates.iter().rev().take(8) {
+        let diff = date.signed_duration_since(today).num_days();
+        let human = date.format("%B %d, %Y").to_string();
+        let iso = date.format("%Y-%m-%d").to_string();
+
+        if diff < 0 {
+            let days_ago = -diff;
+            notes.push(format!(
+                "{human} ({iso}) -> IN THE PAST ({days_ago} days ago, BEFORE today {today_iso}). This date has ALREADY PASSED — convert older 'will launch' / 'set to launch' articles into PAST TENSE ('launched on', 'was released on')."
+            ));
+        } else if diff == 0 {
+            notes.push(format!(
+                "{human} ({iso}) -> TODAY ({today_iso}). Use present tense ('launches today', 'is happening today')."
+            ));
+        } else {
+            notes.push(format!(
+                "{human} ({iso}) -> IN THE FUTURE (in {diff} days, AFTER today {today_iso}). Has NOT happened yet — use future tense."
+            ));
+        }
+    }
+
+    for (y, m) in month_years.into_iter().rev().take(4) {
+        if exact_dates.iter().any(|d| d.year() == y && d.month() == m) {
+            continue;
+        }
+        if let Some(first_of_month) = NaiveDate::from_ymd_opt(y, m, 1) {
+            let label = first_of_month.format("%B %Y").to_string();
+            if (y, m) < (today.year(), today.month()) {
+                notes.push(format!(
+                    "{label} -> PAST MONTH (already ended before today {today_iso}). Use past tense."
+                ));
+            } else if (y, m) > (today.year(), today.month()) {
+                notes.push(format!(
+                    "{label} -> FUTURE MONTH (after today {today_iso}). Use future tense."
+                ));
+            }
+        }
+    }
+
+    notes
+}
+
+fn parse_month_name(token: &str) -> Option<u32> {
+    match token.to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_day_number(token: &str) -> Option<u32> {
+    let lower = token.to_ascii_lowercase();
+    let digits = lower
+        .strip_suffix("st")
+        .or_else(|| lower.strip_suffix("nd"))
+        .or_else(|| lower.strip_suffix("rd"))
+        .or_else(|| lower.strip_suffix("th"))
+        .unwrap_or(&lower);
+    let d: u32 = digits.parse().ok()?;
+    if (1..=31).contains(&d) {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+fn parse_year_number(token: &str) -> Option<i32> {
+    if token.len() == 4 && token.bytes().all(|b| b.is_ascii_digit()) {
+        let y: i32 = token.parse().ok()?;
+        if (1990..=2040).contains(&y) {
+            Some(y)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+// ---------------- TOOL SCHEMAS & LABELS ----------------
+
 pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "type": "function",
             "function": {
                 "name": "get_current_datetime",
-                "description": "Get the user's current local date, day of week, local time, and timezone. Call for date, time, or countdown/calendar math.",
+                "description": "Get the user's current local date, day of week, local time, and timezone.",
                 "parameters": { "type": "object", "properties": {}, "required": [] }
             }
         }),
@@ -200,10 +459,7 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "expression": {
-                            "type": "string",
-                            "description": "Math expression, e.g. '(148.50 * 1.18) / 4' or '5000 * (1 + 0.08)^3'"
-                        }
+                        "expression": { "type": "string", "description": "Math expression, e.g. '(148.50 * 1.18) / 4'" }
                     },
                     "required": ["expression"]
                 }
@@ -218,8 +474,8 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "value": { "type": "number", "description": "Numeric amount to convert" },
-                        "from_unit": { "type": "string", "description": "Source unit, e.g. 'km', 'lb', 'c', 'cup', 'ft'" },
-                        "to_unit": { "type": "string", "description": "Target unit, e.g. 'mi', 'kg', 'f', 'ml', 'cm'" }
+                        "from_unit": { "type": "string", "description": "Source unit, e.g. 'km', 'lb', 'c', 'cup'" },
+                        "to_unit": { "type": "string", "description": "Target unit, e.g. 'mi', 'kg', 'f', 'ml'" }
                     },
                     "required": ["value", "from_unit", "to_unit"]
                 }
@@ -229,23 +485,13 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "manage_tasks",
-                "description": "Manage the user's private to-do list, errands, or shopping/grocery checklist stored on this computer.",
+                "description": "Manage the user's private to-do list, errands, or shopping checklist stored on this computer.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ["add", "list", "complete", "delete"],
-                            "description": "'add' new task/item, 'list' current items, 'complete' to check off a task, or 'delete' to remove it."
-                        },
-                        "task": {
-                            "type": "string",
-                            "description": "Task text when adding, or matching keyword/ID when completing or deleting."
-                        },
-                        "category": {
-                            "type": "string",
-                            "description": "Optional group like 'general', 'shopping', 'work', or 'errands'."
-                        }
+                        "action": { "type": "string", "enum": ["add", "list", "complete", "delete"] },
+                        "task": { "type": "string", "description": "Task text or matching keyword/ID" },
+                        "category": { "type": "string", "description": "Optional group like 'general', 'shopping', or 'work'" }
                     },
                     "required": ["action"]
                 }
@@ -255,19 +501,12 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "manage_notes",
-                "description": "Save, list, or delete personal notes, facts, and reminders stored privately on the user's computer.",
+                "description": "Save, list, or delete personal notes and reminders stored privately on this computer.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ["save", "list", "delete"],
-                            "description": "'save' to remember info, 'list' to view saved notes, 'delete' to remove matching notes."
-                        },
-                        "content": {
-                            "type": "string",
-                            "description": "Note text for 'save', or optional search keyword for 'list'/'delete'."
-                        }
+                        "action": { "type": "string", "enum": ["save", "list", "delete"] },
+                        "content": { "type": "string", "description": "Note text for 'save', or keyword filter" }
                     },
                     "required": ["action"]
                 }
@@ -280,14 +519,11 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search the live internet and Wikipedia in full detail. MUST be called for movies, release dates, schedules, people, companies, products, prices, events, or ANY factual question where exact up-to-date details matter.",
+                "description": "Search live web pages, full Wikipedia lead summaries, and recent news with present-day timeline checks. Call for games, movies, launch/release dates, people, products, prices, or factual questions.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": "Specific search query, e.g. 'Avengers Doomsday release date cast' or 'iPhone 17 specs'"
-                        }
+                        "query": { "type": "string", "description": "Concise search query, e.g. 'GTA 6 release date' or 'Avengers Doomsday'" }
                     },
                     "required": ["query"]
                 }
@@ -298,14 +534,11 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "get_latest_news",
-                "description": "Fetch live recent news headlines and publication dates on any topic, country, sport, or company.",
+                "description": "Fetch live recent news headlines and publication dates on any topic.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "topic": {
-                            "type": "string",
-                            "description": "News topic or search phrase, e.g. 'technology', 'cricket India', or 'Avengers Doomsday'"
-                        }
+                        "topic": { "type": "string", "description": "News topic, e.g. 'GTA 6' or 'technology'" }
                     },
                     "required": ["topic"]
                 }
@@ -316,15 +549,10 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "read_webpage",
-                "description": "Open and read the main text of a specific webpage URL pasted by the user so you can summarize or answer questions about it.",
+                "description": "Open and read a specific http:// or https:// URL pasted by the user.",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "url": {
-                            "type": "string",
-                            "description": "Full http:// or https:// URL to read"
-                        }
-                    },
+                    "properties": { "url": { "type": "string" } },
                     "required": ["url"]
                 }
             }
@@ -334,13 +562,13 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "convert_currency",
-                "description": "Convert money between world currencies using live exchange rates (e.g. USD, INR, EUR, GBP, JPY, CAD, AUD, AED).",
+                "description": "Convert money between world currencies using live exchange rates (USD, INR, EUR, GBP, JPY, CAD, AUD).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "amount": { "type": "number", "description": "Amount of money to convert, e.g. 150" },
-                        "from_currency": { "type": "string", "description": "3-letter currency code, e.g. 'USD'" },
-                        "to_currency": { "type": "string", "description": "3-letter currency code, e.g. 'INR' or 'EUR'" }
+                        "amount": { "type": "number" },
+                        "from_currency": { "type": "string" },
+                        "to_currency": { "type": "string" }
                     },
                     "required": ["amount", "from_currency", "to_currency"]
                 }
@@ -351,12 +579,10 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "get_weather",
-                "description": "Get live current weather conditions and today's high/low forecast for any city or town.",
+                "description": "Get live current weather conditions and today's high/low forecast for any city.",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "city": { "type": "string", "description": "City name, e.g. 'Chandigarh', 'London', 'Tokyo'" }
-                    },
+                    "properties": { "city": { "type": "string" } },
                     "required": ["city"]
                 }
             }
@@ -369,9 +595,7 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
                 "description": "Look up dictionary definitions, pronunciation, examples, and synonyms for an English word.",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "word": { "type": "string", "description": "Single English word to define, e.g. 'ephemeral'" }
-                    },
+                    "properties": { "word": { "type": "string" } },
                     "required": ["word"]
                 }
             }
@@ -381,7 +605,6 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
     tools
 }
 
-/// People-friendly activity pill text shown in the chat UI.
 pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
     match name {
         "web_search" | "search_reference" => {
@@ -401,11 +624,7 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
             }
         }
         "read_webpage" => {
-            if done {
-                "Read linked webpage".into()
-            } else {
-                "Reading webpage...".into()
-            }
+            if done { "Read linked webpage".into() } else { "Reading webpage...".into() }
         }
         "convert_currency" => {
             let from = args["from_currency"].as_str().unwrap_or("").to_uppercase();
@@ -417,11 +636,7 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
             }
         }
         "convert_units" => {
-            if done {
-                "Converted measurement".into()
-            } else {
-                "Converting measurement...".into()
-            }
+            if done { "Converted measurement".into() } else { "Converting measurement...".into() }
         }
         "define_word" => {
             let w = args["word"].as_str().unwrap_or("word").trim();
@@ -432,48 +647,16 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
             }
         }
         "manage_tasks" => match args["action"].as_str().unwrap_or("list") {
-            "add" => {
-                if done {
-                    "Added to your task list".into()
-                } else {
-                    "Adding task...".into()
-                }
-            }
-            "complete" => {
-                if done {
-                    "Checked off task".into()
-                } else {
-                    "Updating task list...".into()
-                }
-            }
-            "delete" => {
-                if done {
-                    "Removed from task list".into()
-                } else {
-                    "Updating task list...".into()
-                }
-            }
-            _ => {
-                if done {
-                    "Checked your task list".into()
-                } else {
-                    "Checking task list...".into()
-                }
-            }
+            "add" => if done { "Added to your task list".into() } else { "Adding task...".into() },
+            "complete" => if done { "Checked off task".into() } else { "Updating task list...".into() },
+            "delete" => if done { "Removed from task list".into() } else { "Updating task list...".into() },
+            _ => if done { "Checked your task list".into() } else { "Checking task list...".into() },
         },
         "get_current_datetime" => {
-            if done {
-                "Checked current date & time".into()
-            } else {
-                "Checking date & time...".into()
-            }
+            if done { "Checked current date & time".into() } else { "Checking date & time...".into() }
         }
         "calculate_math" => {
-            if done {
-                "Calculated exact result".into()
-            } else {
-                "Running calculation...".into()
-            }
+            if done { "Calculated exact result".into() } else { "Running calculation...".into() }
         }
         "get_weather" => {
             let city = args["city"].as_str().unwrap_or("location").trim();
@@ -484,28 +667,10 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
             }
         }
         "manage_notes" => match args["action"].as_str().unwrap_or("list") {
-            "save" => {
-                if done {
-                    "Saved to your private notes".into()
-                } else {
-                    "Saving note...".into()
-                }
-            }
-            _ => {
-                if done {
-                    "Checked your saved notes".into()
-                } else {
-                    "Checking saved notes...".into()
-                }
-            }
+            "save" => if done { "Saved to your private notes".into() } else { "Saving note...".into() },
+            _ => if done { "Checked your saved notes".into() } else { "Checking saved notes...".into() },
         },
-        _ => {
-            if done {
-                "Completed helper step".into()
-            } else {
-                "Working...".into()
-            }
-        }
+        _ => if done { "Completed helper step".into() } else { "Working...".into() },
     }
 }
 
@@ -571,7 +736,7 @@ pub async fn execute_tool(
     }
 }
 
-// ---------------- 1. LIVE WEB SEARCH (DuckDuckGo HTML + Full Wikipedia Lead Extract) ----------------
+// ---------------- 1. 3-WAY LIVE WEB SEARCH + PRESENT-DAY TIMELINE CHECK ----------------
 
 pub async fn run_web_search(http: &reqwest::Client, query: &str) -> String {
     let trimmed = query.trim();
@@ -579,11 +744,16 @@ pub async fn run_web_search(http: &reqwest::Client, query: &str) -> String {
         return json!({ "error": "Search query is empty." }).to_string();
     }
 
-    // Run DuckDuckGo HTML web search and Wikipedia full lead extract concurrently
-    let (ddg_results, wiki_extract) =
-        tokio::join!(fetch_duckduckgo_results(http, trimmed), fetch_wikipedia_extract(http, trimmed));
+    let entity_query = extract_wikipedia_entity_query(trimmed);
 
-    if ddg_results.is_empty() && wiki_extract.is_none() {
+    // Fetch DuckDuckGo web results, Wikipedia lead extract (with cleaned entity), and recent Google News concurrently
+    let (ddg_results, wiki_extract, recent_news) = tokio::join!(
+        fetch_duckduckgo_results(http, trimmed),
+        fetch_wikipedia_extract(http, &entity_query),
+        fetch_news_items(http, &entity_query, 4)
+    );
+
+    if ddg_results.is_empty() && wiki_extract.is_none() && recent_news.is_empty() {
         return json!({
             "query": trimmed,
             "error": "No live web results returned (check internet connection)."
@@ -591,9 +761,44 @@ pub async fn run_web_search(http: &reqwest::Client, query: &str) -> String {
         .to_string();
     }
 
+    // Collect text across all 3 sources and compute exact past/present/future date labels
+    let mut combined_text = String::new();
+    if let Some(ref w) = wiki_extract {
+        if let Some(s) = w["summary"].as_str() {
+            combined_text.push_str(s);
+            combined_text.push(' ');
+        }
+    }
+    for item in &ddg_results {
+        if let Some(t) = item["title"].as_str() {
+            combined_text.push_str(t);
+            combined_text.push(' ');
+        }
+        if let Some(s) = item["snippet"].as_str() {
+            combined_text.push_str(s);
+            combined_text.push(' ');
+        }
+    }
+    for n in &recent_news {
+        if let Some(h) = n["headline"].as_str() {
+            combined_text.push_str(h);
+            combined_text.push(' ');
+        }
+        if let Some(p) = n["published"].as_str() {
+            combined_text.push_str(p);
+            combined_text.push(' ');
+        }
+    }
+
+    let now = Local::now();
+    let timeline_notes = extract_and_annotate_dates(&combined_text);
+
     json!({
+        "current_system_date": now.format("%A, %B %d, %Y (%Y-%m-%d)").to_string(),
+        "timeline_check_relative_to_today": timeline_notes,
         "query": trimmed,
         "wikipedia_detailed_summary": wiki_extract,
+        "recent_news_headlines": recent_news,
         "web_results": ddg_results
     })
     .to_string()
@@ -622,6 +827,13 @@ async fn fetch_duckduckgo_results(http: &reqwest::Client, query: &str) -> Vec<Va
     parse_ddg_html(&html, 5)
 }
 
+fn truncate_str_safe(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
 fn parse_ddg_html(html: &str, limit: usize) -> Vec<Value> {
     let mut results = Vec::new();
     let mut cursor = html;
@@ -632,7 +844,6 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<Value> {
         };
         let after_class = &cursor[a_idx..];
 
-        // Extract link title inside <a class="result__a" ...>...</a>
         let Some(tag_close) = after_class.find('>') else {
             break;
         };
@@ -642,7 +853,6 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<Value> {
         };
         let title = clean_html_text(&after_open[..end_a]);
 
-        // Look ahead for the matching result__snippet before the next result__a
         let rest = &after_open[end_a + 4..];
         let next_result_boundary = rest.find("result__a").unwrap_or(rest.len());
         let block = &rest[..next_result_boundary];
@@ -652,12 +862,15 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<Value> {
             let s_part = &block[s_idx..];
             if let Some(s_gt) = s_part.find('>') {
                 let s_body = &s_part[s_gt + 1..];
-                let s_end = s_body
+                let raw_slice = match s_body
                     .find("</a>")
                     .or_else(|| s_body.find("</div>"))
                     .or_else(|| s_body.find("</span>"))
-                    .unwrap_or_else(|| s_body.len().min(420));
-                snippet = clean_html_text(&s_body[..s_end]);
+                {
+                    Some(end_pos) => &s_body[..end_pos],
+                    None => truncate_str_safe(s_body, 420),
+                };
+                snippet = clean_html_text(raw_slice);
             }
         }
 
@@ -674,12 +887,10 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<Value> {
     results
 }
 
-/// Searches Wikipedia and fetches up to 2,200 characters of the top article's full plain-text
-/// lead section (where exact release dates, cast lists, and key figures appear).
-async fn fetch_wikipedia_extract(http: &reqwest::Client, query: &str) -> Option<Value> {
+async fn fetch_wikipedia_extract(http: &reqwest::Client, entity_query: &str) -> Option<Value> {
     let search_url = format!(
         "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit=2&utf8=1&format=json",
-        url_encode(query)
+        url_encode(entity_query)
     );
 
     let resp = http
@@ -696,7 +907,7 @@ async fn fetch_wikipedia_extract(http: &reqwest::Client, query: &str) -> Option<
     }
 
     let extract_url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=2200&redirects=1&titles={}&format=json",
+        "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=2400&redirects=1&titles={}&format=json",
         url_encode(title)
     );
 
@@ -721,9 +932,9 @@ async fn fetch_wikipedia_extract(http: &reqwest::Client, query: &str) -> Option<
     }))
 }
 
-// ---------------- 2. LATEST NEWS (Google News RSS) ----------------
+// ---------------- 2. LATEST NEWS (Google News RSS + Date Check) ----------------
 
-async fn run_latest_news(http: &reqwest::Client, topic: &str) -> String {
+async fn fetch_news_items(http: &reqwest::Client, topic: &str, max_items: usize) -> Vec<Value> {
     let trimmed = topic.trim();
     let feed_url = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("top") {
         "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en".to_string()
@@ -740,17 +951,16 @@ async fn run_latest_news(http: &reqwest::Client, topic: &str) -> String {
         .send()
         .await
     else {
-        return json!({ "error": "Could not reach live news feed (computer may be offline)." })
-            .to_string();
+        return Vec::new();
     };
 
     let Ok(xml) = resp.text().await else {
-        return json!({ "error": "Could not read news feed response." }).to_string();
+        return Vec::new();
     };
 
     let mut headlines = Vec::new();
     let mut rest = xml.as_str();
-    while headlines.len() < 7 {
+    while headlines.len() < max_items {
         let Some(start) = rest.find("<item>") else {
             break;
         };
@@ -774,7 +984,32 @@ async fn run_latest_news(http: &reqwest::Client, topic: &str) -> String {
         rest = &after_start[end + 7..];
     }
 
+    headlines
+}
+
+async fn run_latest_news(http: &reqwest::Client, topic: &str) -> String {
+    let trimmed = topic.trim();
+    let headlines = fetch_news_items(http, trimmed, 7).await;
+    if headlines.is_empty() {
+        return json!({ "error": "Could not reach live news feed (computer may be offline)." })
+            .to_string();
+    }
+
+    let mut combined = String::new();
+    for h in &headlines {
+        if let Some(t) = h["headline"].as_str() {
+            combined.push_str(t);
+            combined.push(' ');
+        }
+        if let Some(p) = h["published"].as_str() {
+            combined.push_str(p);
+            combined.push(' ');
+        }
+    }
+
     json!({
+        "current_system_date": Local::now().format("%A, %B %d, %Y (%Y-%m-%d)").to_string(),
+        "timeline_check_relative_to_today": extract_and_annotate_dates(&combined),
         "topic": if trimmed.is_empty() { "Top Headlines" } else { trimmed },
         "headlines": headlines
     })
@@ -833,6 +1068,8 @@ async fn run_read_webpage(http: &reqwest::Client, url: &str) -> String {
     let excerpt: String = plain.chars().take(3500).collect();
 
     json!({
+        "current_system_date": Local::now().format("%A, %B %d, %Y (%Y-%m-%d)").to_string(),
+        "timeline_check_relative_to_today": extract_and_annotate_dates(&excerpt),
         "url": trimmed,
         "content_excerpt": excerpt
     })
@@ -862,7 +1099,7 @@ fn remove_tag_blocks(html: &str, tag: &str) -> String {
     out
 }
 
-// ---------------- 4. LIVE CURRENCY EXCHANGE (Frankfurter v2) ----------------
+// ---------------- 4. LIVE CURRENCY EXCHANGE ----------------
 
 async fn run_currency_conversion(
     http: &reqwest::Client,
@@ -940,7 +1177,6 @@ fn run_unit_conversion(value: f64, from_raw: &str, to_raw: &str) -> String {
     let from = canonical_unit(from_raw);
     let to = canonical_unit(to_raw);
 
-    // Temperature
     if matches!(from, "c" | "f" | "k") && matches!(to, "c" | "f" | "k") {
         let celsius = match from {
             "c" => value,
@@ -961,7 +1197,6 @@ fn run_unit_conversion(value: f64, from_raw: &str, to_raw: &str) -> String {
         .to_string();
     }
 
-    // Length (base: meters), Weight (base: grams), Volume (base: ml), Speed (base: km/h)
     let factor = |u: &str| -> Option<(&'static str, f64)> {
         match u {
             "m" => Some(("length", 1.0)),
@@ -999,7 +1234,10 @@ fn run_unit_conversion(value: f64, from_raw: &str, to_raw: &str) -> String {
             let result = (value * f_a) / f_b;
             json!({
                 "input": format!("{value} {from_raw}"),
-                "result": format!("{result:.4}").trim_end_matches('0').trim_end_matches('.').to_string(),
+                "result": format!("{result:.4}")
+                    .trim_end_matches('0')
+                    .trim_end_matches('.')
+                    .to_string(),
                 "unit": to_raw
             })
             .to_string()
@@ -1025,7 +1263,7 @@ fn canonical_unit(raw: &str) -> &'static str {
         "ft" | "foot" | "feet" => "ft",
         "in" | "inch" | "inches" => "in",
         "kg" | "kilogram" | "kilograms" | "kilo" | "kilos" => "kg",
-        "g" | "gram" | "grams" => "g",
+        "g" | "gram" | "grams" | "g",
         "mg" | "milligram" | "milligrams" => "mg",
         "lb" | "lbs" | "pound" | "pounds" => "lb",
         "oz" | "ounce" | "ounces" => "oz",
@@ -1317,8 +1555,12 @@ async fn run_weather(http: &reqwest::Client, city: &str) -> String {
     let cur = &wx_json["current"];
     let temp_c = cur["temperature_2m"].as_f64().unwrap_or(0.0);
     let temp_f = temp_c * 9.0 / 5.0 + 32.0;
-    let high_c = wx_json["daily"]["temperature_2m_max"][0].as_f64().unwrap_or(temp_c);
-    let low_c = wx_json["daily"]["temperature_2m_min"][0].as_f64().unwrap_or(temp_c);
+    let high_c = wx_json["daily"]["temperature_2m_max"][0]
+        .as_f64()
+        .unwrap_or(temp_c);
+    let low_c = wx_json["daily"]["temperature_2m_min"][0]
+        .as_f64()
+        .unwrap_or(temp_c);
     let code = cur["weather_code"].as_i64().unwrap_or(-1);
 
     json!({
