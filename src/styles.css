@@ -198,7 +198,173 @@ button:disabled {
   font-size: 0.82rem;
 }
 
+/* --- Workspace & Saved Conversations Sidebar --- */
+
+.workspace-shell {
+  display: flex;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+}
+
+.chat-sidebar {
+  width: 270px;
+  flex-shrink: 0;
+  background: #f1f5f9;
+  border-right: 1px solid #e2e8f0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.sidebar-top {
+  padding: 14px 14px 10px;
+}
+
+.btn-new-chat {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid #cbd5e1;
+  padding: 10px 14px;
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+.btn-new-chat:hover {
+  border-color: #93c5fd;
+  background: #eff6ff;
+  color: #1d4ed8;
+}
+
+.sidebar-section-label {
+  padding: 8px 18px 6px;
+  font-size: 0.73rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748b;
+}
+
+.thread-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 10px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sidebar-empty {
+  padding: 16px 12px;
+  font-size: 0.82rem;
+  color: #64748b;
+  line-height: 1.5;
+}
+
+.thread-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  cursor: pointer;
+  transition: background 120ms ease;
+}
+
+.thread-item:hover {
+  background: #e2e8f0;
+}
+
+.thread-item.active {
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.06);
+}
+
+.thread-main {
+  min-width: 0;
+  flex: 1;
+}
+
+.thread-title {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: #0f172a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.thread-meta {
+  font-size: 0.74rem;
+  color: #64748b;
+  margin-top: 2px;
+}
+
+.thread-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.thread-item:hover .thread-actions,
+.thread-item.active .thread-actions {
+  opacity: 1;
+}
+
+.icon-btn {
+  padding: 3px 7px;
+  font-size: 0.82rem;
+  border-radius: 7px;
+  background: transparent;
+  color: #475569;
+}
+
+.icon-btn:hover {
+  background: #cbd5e1;
+  color: #0f172a;
+}
+
+.icon-btn-danger:hover {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.thread-rename-input {
+  width: 100%;
+  border: 1px solid #2563eb;
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 0.85rem;
+  font-family: inherit;
+  outline: none;
+}
+
+.btn-sidebar-toggle {
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid #e2e8f0;
+  padding: 7px 10px;
+  border-radius: 10px;
+  font-size: 0.95rem;
+}
+
+.btn-sidebar-toggle:hover {
+  background: #e2e8f0;
+}
+
+/* --- Main Chat Pane --- */
+
 .chat-layout {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -366,7 +532,8 @@ button:disabled {
 }
 
 .message-stack {
-  max-width: 76%;
+  max-width: 78%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -401,15 +568,16 @@ button:disabled {
 .bubble {
   padding: 12px 16px;
   border-radius: 16px;
-  white-space: pre-wrap;
-  line-height: 1.55;
+  line-height: 1.58;
   font-size: 0.94rem;
+  overflow-wrap: break-word;
 }
 
 .bubble-user {
   background: #2563eb;
   color: #ffffff;
   border-bottom-right-radius: 4px;
+  white-space: pre-wrap;
 }
 
 .bubble-assistant {
@@ -418,6 +586,175 @@ button:disabled {
   color: #0f172a;
   border-bottom-left-radius: 4px;
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.03);
+}
+
+.reply-actions {
+  display: flex;
+  gap: 8px;
+  padding-left: 4px;
+}
+
+.btn-copy-reply {
+  background: transparent;
+  color: #64748b;
+  font-size: 0.76rem;
+  font-weight: 500;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.btn-copy-reply:hover {
+  background: #e2e8f0;
+  color: #0f172a;
+}
+
+/* --- Markdown Typography, Lists, Tables & Code Blocks --- */
+
+.markdown-body > *:first-child {
+  margin-top: 0;
+}
+
+.markdown-body > *:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body p {
+  margin: 0 0 0.75em;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4 {
+  margin: 1em 0 0.45em;
+  line-height: 1.3;
+  color: #0f172a;
+}
+
+.markdown-body h1 {
+  font-size: 1.22rem;
+}
+.markdown-body h2 {
+  font-size: 1.1rem;
+}
+.markdown-body h3 {
+  font-size: 1rem;
+}
+
+.markdown-body ul,
+.markdown-body ol {
+  margin: 0.45em 0 0.8em;
+  padding-left: 1.35em;
+}
+
+.markdown-body li + li {
+  margin-top: 0.28em;
+}
+
+.markdown-body blockquote {
+  margin: 0.75em 0;
+  padding: 6px 12px;
+  border-left: 3px solid #93c5fd;
+  background: #f8fafc;
+  color: #334155;
+  border-radius: 0 8px 8px 0;
+}
+
+.markdown-body a {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.markdown-body hr {
+  border: none;
+  border-top: 1px solid #e2e8f0;
+  margin: 1em 0;
+}
+
+.markdown-body :not(pre) > code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85em;
+  background: #f1f5f9;
+  color: #0f172a;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+}
+
+.md-code-block {
+  margin: 0.8em 0;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid #1e293b;
+  background: #0f172a;
+}
+
+.md-code-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 12px;
+  background: #1e293b;
+  color: #cbd5e1;
+  font-size: 0.75rem;
+}
+
+.md-code-lang {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  text-transform: lowercase;
+}
+
+.md-code-copy {
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+  padding: 3px 9px;
+  font-size: 0.73rem;
+  border-radius: 6px;
+}
+
+.md-code-copy:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.md-code-block pre {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+.md-table-wrap {
+  overflow-x: auto;
+  margin: 0.8em 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.markdown-body table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.87rem;
+}
+
+.markdown-body th,
+.markdown-body td {
+  padding: 8px 12px;
+  border-bottom: 1px solid #e2e8f0;
+  text-align: left;
+}
+
+.markdown-body th {
+  background: #f8fafc;
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.markdown-body tr:last-child td {
+  border-bottom: none;
 }
 
 .thinking-text {
