@@ -1042,6 +1042,9 @@ async fn send_chat_stream(
     thread_id: String,
     messages: Vec<ChatMessage>,
     allow_online_tools: bool,
+    response_style: Option<String>,
+    language: Option<String>,
+    user_name: Option<String>,
 ) -> Result<(), String> {
     state.chat_cancel.store(false, Ordering::SeqCst);
     let clean_history = normalize_chat_history(&messages);
@@ -1146,7 +1149,10 @@ async fn send_chat_stream(
         "content": tools::build_system_prompt(
             allow_online_tools,
             active_topic.as_deref(),
-            &updated_research
+            &updated_research,
+            response_style.as_deref(),
+            language.as_deref(),
+            user_name.as_deref(),
         )
     }));
 
