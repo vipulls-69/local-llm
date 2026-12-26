@@ -29,12 +29,17 @@ export default function App() {
     <ChatView
       serverStatus={ai.serverStatus}
       allowOnlineTools={ai.allowOnlineTools}
+      threads={ai.threads}
+      activeThreadId={ai.activeThreadId}
       messages={ai.messages}
       isStreaming={ai.isStreaming}
       error={ai.error}
       onSend={ai.sendMessage}
       onStop={ai.stopGeneration}
-      onClear={ai.clearChat}
+      onNewChat={ai.startNewChat}
+      onSelectThread={ai.selectThread}
+      onRenameThread={ai.renameThread}
+      onDeleteThread={ai.deleteThread}
       onReconnect={ai.reconnectAssistant}
       onToggleOnlineTools={ai.toggleOnlineTools}
       onDismissError={ai.dismissError}
