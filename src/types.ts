@@ -68,3 +68,29 @@ export interface ChatThreadSummary {
   updatedAt: number;
   messageCount: number;
 }
+
+export interface TodoItem {
+  id: number;
+  task: string;
+  category: string;
+  completed: boolean;
+  created_at: string;
+}
+
+export interface SavedNote {
+  id: number;
+  content: string;
+  saved_at: string;
+}
+
+export interface ListsAndNotesSnapshot {
+  tasks: TodoItem[];
+  notes: SavedNote[];
+}
+
+export interface TimerUpdatePayload {
+  id: number;
+  label: string;
+  remaining_secs: number;
+  done: boolean;
+}
