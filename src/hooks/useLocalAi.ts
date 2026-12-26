@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -54,7 +54,19 @@ export function useLocalAi() {
   const [error, setError] = useState<FriendlyError | null>(null);
 
   const [messages, setMessages] = useState<UiChatMessage[]>([]);
+  const messagesRef = useRef<UiChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
+
+  const updateMessages = useCallback(
+    (updater: (prev: UiChatMessage[]) => UiChatMessage[]) => {
+      setMessages((prev) => {
+        const next = updater(prev);
+        messagesRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
 
   useEffect(() => {
     let disposed = false;
@@ -94,7 +106,7 @@ export function useLocalAi() {
       const unTool = await listen<ToolActivityPayload>("chat-tool-activity", (e) => {
         if (disposed) return;
         const { request_id, step_id, label, status } = e.payload;
-        setMessages((prev) =>
+        updateMessages((prev) =>
           prev.map((m) => {
             if (m.id !== request_id) return m;
             const existing = m.toolSteps ?? [];
@@ -116,7 +128,7 @@ export function useLocalAi() {
         if (disposed) return;
         const { request_id, delta, done, error: streamErr } = e.payload;
         if (delta) {
-          setMessages((prev) =>
+          updateMessages((prev) =>
             prev.map((m) => (m.id === request_id ? { ...m, content: m.content + delta } : m))
           );
         }
@@ -149,7 +161,7 @@ export function useLocalAi() {
       disposed = true;
       unlisteners.forEach((fn) => fn());
     };
-  }, []);
+  }, [updateMessages]);
 
   const startOrResumeDownload = useCallback(async () => {
     setError(null);
@@ -207,12 +219,14 @@ export function useLocalAi() {
         toolSteps: [],
       };
 
-      const historyForApi = [...messages, userMsg].map(({ role, content }) => ({
+      // Read live ref and exclude any empty cancelled assistant bubbles before sending history
+      const priorNonEmpty = messagesRef.current.filter((m) => m.content.trim().length > 0);
+      const historyForApi = [...priorNonEmpty, userMsg].map(({ role, content }) => ({
         role,
         content,
       }));
 
-      setMessages((prev) => [...prev, userMsg, assistantPlaceholder]);
+      updateMessages(() => [...priorNonEmpty, userMsg, assistantPlaceholder]);
       setIsStreaming(true);
 
       try {
@@ -224,19 +238,12 @@ export function useLocalAi() {
       } catch (err) {
         setError(toFriendlyError(String(err)));
         setIsStreaming(false);
-        setMessages((prev) =>
-          prev.filter(
-            (m) =>
-              !(
-                m.id === assistantId &&
-                m.content.length === 0 &&
-                (!m.toolSteps || m.toolSteps.length === 0)
-              )
-          )
+        updateMessages((prev) =>
+          prev.filter((m) => !(m.id === assistantId && m.content.trim().length === 0))
         );
       }
     },
-    [allowOnlineTools, isStreaming, messages]
+    [allowOnlineTools, isStreaming, updateMessages]
   );
 
   const stopGeneration = useCallback(async () => {
@@ -247,12 +254,17 @@ export function useLocalAi() {
     }
   }, []);
 
-  const clearChat = useCallback(() => {
+  const clearChat = useCallback(async () => {
     if (!isStreaming) {
-      setMessages([]);
+      updateMessages(() => []);
       setError(null);
+      try {
+        await invoke("clear_chat_memory");
+      } catch {
+        // Non-blocking cleanup
+      }
     }
-  }, [isStreaming]);
+  }, [isStreaming, updateMessages]);
 
   const toggleOnlineTools = useCallback(() => {
     setAllowOnlineTools((prev) => !prev);
