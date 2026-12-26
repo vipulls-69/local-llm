@@ -7,13 +7,12 @@ export default function App() {
   const ai = useLocalAi();
 
   if (ai.loadingInit) {
-    return <div className="loading-screen">Checking local AI model...</div>;
+    return <div className="loading-screen">Opening your assistant...</div>;
   }
 
   if (!ai.modelReady) {
     return (
       <ModelSetupCard
-        displayName={ai.displayName}
         downloadedBytes={ai.downloadedBytes}
         totalBytes={ai.totalBytes}
         speedBps={ai.speedBps}
@@ -28,16 +27,16 @@ export default function App() {
 
   return (
     <ChatView
-      displayName={ai.displayName}
       serverStatus={ai.serverStatus}
-      port={ai.port}
+      allowOnlineTools={ai.allowOnlineTools}
       messages={ai.messages}
       isStreaming={ai.isStreaming}
       error={ai.error}
       onSend={ai.sendMessage}
       onStop={ai.stopGeneration}
       onClear={ai.clearChat}
-      onWakeServer={ai.wakeServer}
+      onReconnect={ai.reconnectAssistant}
+      onToggleOnlineTools={ai.toggleOnlineTools}
       onDismissError={ai.dismissError}
     />
   );
