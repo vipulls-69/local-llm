@@ -7,6 +7,13 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tokio::fs;
 
+#[derive(Clone, Debug)]
+pub struct ResearchBlock {
+    pub topic: String,
+    pub query: String,
+    pub summary: String,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct SavedNote {
     id: u64,
@@ -23,78 +30,136 @@ struct TodoItem {
     created_at: String,
 }
 
-/// Top-level system prompt placed at messages[0].
-pub fn build_system_prompt(allow_online: bool) -> String {
+/// Builds messages[0] (system) with the live clock, multi-turn pronoun continuity rules,
+/// and compact plain-text reference context carried across the current conversation.
+pub fn build_system_prompt(
+    allow_online: bool,
+    active_topic: Option<&str>,
+    research_blocks: &[ResearchBlock],
+) -> String {
     let now = Local::now();
     let today_human = now.format("%A, %B %d, %Y").to_string();
     let today_iso = now.format("%Y-%m-%d").to_string();
     let time_now = now.format("%I:%M %p (%:z)").to_string();
 
-    let online_rules = if allow_online {
-        "- MANDATORY WEB LOOKUP: Your built-in training memory is frozen in the past. \
-Whenever the user asks about ANY video game, movie, TV show, product, release/launch date, celebrity, company, \
-sporting event, award, price, or current event, call `web_search` (or `get_latest_news`) BEFORE answering.\n\
-- If the user pastes an http:// or https:// link, call `read_webpage`.\n\
-- For live currency rates, call `convert_currency`. For dictionary meanings, call `define_word`. For weather, call `get_weather`."
-    } else {
-        "- Web lookup is currently turned OFF by the user. Use offline tools and note when confirming a recent event requires turning Web Lookup back on."
+    let topic_hint = match active_topic {
+        Some(t) if !t.trim().is_empty() => format!(
+            "Current conversation topic from recent turns: \"{t}\". If the user says 'it', 'that', 'this', 'they', 'he', 'she', or asks a short follow-up like 'tell me more', 'who directed it', or 'what about PC?', answer specifically about \"{t}\" unless they clearly introduce a new subject."
+        ),
+        _ => "Track the subject across previous messages so follow-up pronouns ('it', 'that', 'they', 'tell me more') connect seamlessly to what was just discussed.".to_string(),
     };
 
-    format!(
-        "You are a warm, clear, everyday personal assistant running privately on the user's computer.\n\
+    let online_rules = if allow_online {
+        "- LIVE LOOKUPS: When the user asks about a new factual topic, movie, game, release date, person, product, or news story not already covered in the verified reference notes below, call `web_search` (or `get_latest_news`). When calling `web_search` on a follow-up, include the full topic name instead of pronouns like 'it'.\n\
+- Call `read_webpage` for pasted links, `convert_currency` for exchange rates, `define_word` for dictionary definitions, and `get_weather` for city weather."
+    } else {
+        "- Web lookup is currently OFF. Use conversation history and offline tools, and mention if live web confirmation needs Web Lookup turned on."
+    };
+
+    let mut prompt = format!(
+        "You are a warm, natural, everyday personal assistant running privately on the user's computer.\n\
 PRESENT-DAY CLOCK: Today is {today_human} ({today_iso}), local time {time_now}.\n\
-CRITICAL PRESENT-DAY TENSE RULE:\n\
-- You live TODAY ({today_human}), NOT at your training cutoff.\n\
-- Any date earlier than {today_iso} (including earlier months and days in {}) is ALREADY IN THE PAST. \
-Older web pages often say 'will launch', 'is set to release', or 'launches tomorrow' because they were written before the date arrived. \
-When `timeline_check_relative_to_today` marks a date as IN THE PAST, you MUST rewrite your answer in PAST TENSE ('launched on', 'was released on', 'came out on') unless newer news headlines state it was delayed to a future date after {today_iso}.\n\
-- Only use future tense ('will launch', 'is set to release') for dates strictly AFTER {today_iso}.\n\
-- Write naturally without mentioning internal tool names, JSON, or system rules.\n\
-- Call `calculate_math` for arithmetic/percentages, `convert_units` for measurements, `manage_tasks` for checklists, and `manage_notes` for reminders.\n\
+CONVERSATION CONTINUITY:\n\
+- You are having a continuous multi-turn human conversation. Read the prior user and assistant messages carefully before replying.\n\
+- {topic_hint}\n\
+- Do not repeat your entire previous answer when the user asks for more information — build naturally on what you already told them.\n\
+PRESENT-DAY TENSE RULE:\n\
+- Any date earlier than {today_iso} (including earlier dates in {}) is ALREADY IN THE PAST. When timeline notes mark a date as IN THE PAST, use past tense ('launched on', 'was released on') rather than copying old pre-release 'will launch' phrasing.\n\
+- Only use future tense for dates strictly after {today_iso}.\n\
+EVERYDAY TOOLS & STYLE:\n\
+- Write in plain, friendly language without mentioning internal tool names, JSON, or system instructions.\n\
+- Call `calculate_math` for arithmetic/percentages, `convert_units` for measurements, `manage_tasks` for checklists, and `manage_notes` for personal reminders.\n\
 {online_rules}",
         now.year()
-    )
-}
+    );
 
-/// Formats the final user message sent to llama-server so Gemma's Jinja template keeps the
-/// live clock cutoff (and any pre-fetched web facts) right in the model's immediate attention window.
-pub fn build_user_turn_payload(user_content: &str, prefetched_web_json: Option<&str>) -> String {
-    let now = Local::now();
-    let today_human = now.format("%A, %B %d, %Y").to_string();
-    let today_iso = now.format("%Y-%m-%d").to_string();
-    let time_now = now.format("%I:%M %p").to_string();
-
-    match prefetched_web_json {
-        Some(facts) => format!(
-            "[Current Clock: {today_human} ({today_iso}), {time_now}]\n\
-[Tense Reminder: Every date before {today_iso} is ALREADY IN THE PAST — convert old pre-release 'will launch' / 'set to launch' wording into PAST TENSE ('launched on', 'was released on'). Only use future tense for dates after {today_iso}.]\n\
-[Verified Live Web, Wikipedia & News Context]\n\
-{facts}\n\n\
-User question: {user_content}"
-        ),
-        None => format!(
-            "[Current Clock: {today_human} ({today_iso}), {time_now} — treat all dates before {today_iso} as in the past]\n\
-User question: {user_content}"
-        ),
+    if !research_blocks.is_empty() {
+        prompt.push_str("\n\n=== VERIFIED REFERENCE FACTS FOR THIS CONVERSATION ===\n");
+        prompt.push_str("Use these verified facts (and exact dates) when answering questions or follow-ups on these topics:\n");
+        for (i, block) in research_blocks.iter().enumerate() {
+            prompt.push_str(&format!(
+                "\n--- Reference {} (Topic: {} | Query: {}) ---\n{}\n",
+                i + 1,
+                block.topic,
+                block.query,
+                block.summary
+            ));
+        }
     }
+
+    prompt
 }
 
-/// Detects factual, release/launch, news, and entity questions where a 2B model would otherwise
-/// rely on stale pretraining memory.
-pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
-    let trimmed = user_text.trim();
+// ---------------- CONVERSATION TOPIC TRACKING & FOLLOW-UP RESOLUTION ----------------
+
+/// Infers the active subject of the conversation by walking user messages from newest to oldest,
+/// skipping purely referential follow-ups ("tell me more about it") to find the anchor subject.
+pub fn infer_active_topic(
+    messages: &[crate::ChatMessage],
+    fallback_topic: Option<&str>,
+) -> Option<String> {
+    let user_msgs: Vec<&str> = messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| m.content.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if user_msgs.is_empty() {
+        return fallback_topic.map(|s| s.to_string());
+    }
+
+    // Check latest user message first: if it introduces a standalone topic WITHOUT referential pronouns,
+    // update the active topic to the new subject.
+    let latest = user_msgs[user_msgs.len() - 1];
+    if !has_referential_pronoun(latest) && !is_pure_continuation_phrase(latest) {
+        if let Some(candidate) = extract_topic_phrase(latest) {
+            if has_named_entity_cue(latest) || user_msgs.len() == 1 || !starts_with_followup_cue(latest) {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // Otherwise walk prior user turns from most recent backward to find the anchor subject
+    for &msg in user_msgs[..user_msgs.len() - 1].iter().rev() {
+        if has_referential_pronoun(msg) || is_pure_continuation_phrase(msg) {
+            continue;
+        }
+        if let Some(candidate) = extract_topic_phrase(msg) {
+            return Some(candidate);
+        }
+    }
+
+    fallback_topic.map(|s| s.to_string())
+}
+
+/// Decides whether to run a proactive web search before calling llama-server, and if so,
+/// resolves follow-up pronouns ("When did it release on PC?") using `active_topic`.
+pub fn plan_proactive_web_query(
+    last_user_text: &str,
+    has_prior_turns: bool,
+    active_topic: Option<&str>,
+    existing_research: &[ResearchBlock],
+) -> Option<String> {
+    let trimmed = last_user_text.trim();
     if trimmed.len() < 3 || trimmed.len() > 280 {
         return None;
     }
     let lower = trimmed.to_lowercase();
 
-    // Keep offline tools and conversational tasks instant and local
-    let offline_prefixes = [
+    // 1. Never web-search conversational edits, formatting requests, greetings, or local tool intents
+    let non_web_starts = [
         "hi",
         "hello",
         "hey",
         "thanks",
         "thank you",
+        "ok",
+        "okay",
+        "got it",
+        "cool",
+        "great",
+        "nice",
         "good morning",
         "good afternoon",
         "good evening",
@@ -120,13 +185,24 @@ pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
         "what's the weather",
         "what is the weather",
         "rewrite ",
+        "rephrase ",
         "translate ",
+        "summarize what you",
         "summarize this:",
+        "make it shorter",
+        "make it longer",
+        "make that ",
+        "keep it ",
+        "explain that simply",
+        "explain it simply",
+        "in bullet points",
+        "give me bullet",
         "fix my grammar",
         "write an email",
+        "write a ",
         "draft a ",
     ];
-    if offline_prefixes
+    if non_web_starts
         .iter()
         .any(|p| lower == *p || lower.starts_with(p))
     {
@@ -136,6 +212,29 @@ pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
         return None;
     }
 
+    let is_referential = has_prior_turns
+        && active_topic.is_some()
+        && (has_referential_pronoun(trimmed)
+            || is_pure_continuation_phrase(trimmed)
+            || (!has_named_entity_cue(trimmed) && starts_with_followup_cue(trimmed)));
+
+    // 2. Handle pure "tell me more about it" / "elaborate" follow-ups:
+    // If we ALREADY have cached research for `active_topic`, skip redundant network fetches
+    // so the model answers immediately from the cached facts + conversation history.
+    // If we don't have research for `active_topic` yet, fetch `active_topic` directly (never "more about it").
+    if is_referential && is_pure_continuation_phrase(trimmed) {
+        let topic = active_topic?;
+        let already_cached = existing_research
+            .iter()
+            .any(|b| b.topic.eq_ignore_ascii_case(topic));
+        return if already_cached {
+            None
+        } else {
+            Some(topic.to_string())
+        };
+    }
+
+    // 3. Focused factual/recency triggers (no greedy "did ", "has ", or bare "when ")
     let web_triggers = [
         "launch",
         "launched",
@@ -146,19 +245,19 @@ pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
         "come out",
         "out yet",
         "out now",
+        "out on ",
         "delayed",
         "announced",
         "when does ",
         "when did ",
         "when was ",
         "when is ",
-        "when ",
-        "did ",
-        "has ",
         "box office",
         "cast of",
+        "who directed",
+        "director of",
         "trailer",
-        "game",
+        "gameplay",
         "gta",
         "ps5",
         "xbox",
@@ -180,9 +279,13 @@ pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
         "winner",
         "game awards",
         "score of",
-        "who is the ",
+        "who is the ceo",
+        "who is the president",
+        "who is the prime minister",
         "tell me about ",
-        "what happened",
+        "more info on ",
+        "what happened to ",
+        "what happened in ",
         "specs of ",
         "review of ",
         "look up ",
@@ -190,9 +293,116 @@ pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
     ];
 
     let matched_trigger = web_triggers.iter().any(|kw| lower.contains(kw));
+    let has_entity = has_named_entity_cue(trimmed);
+    let question_like = trimmed.ends_with('?')
+        || [
+            "what ", "who ", "where ", "when ", "which ", "is ", "are ", "was ", "did ", "has ",
+        ]
+        .iter()
+        .any(|q| lower.starts_with(q));
 
-    // Catch capitalized entities, acronyms (GTA, IPL, NBA), or years (2024..2030) in questions
-    let has_entity_or_year = trimmed.split_whitespace().enumerate().any(|(idx, w)| {
+    if !matched_trigger && !(question_like && (has_entity || is_referential)) {
+        return None;
+    }
+
+    let cleaned_question = strip_conversational_lead(trimmed);
+
+    // 4. If this turn refers to the active topic ("When did it release on PC?", "Who directed it?"),
+    // anchor the search query with `active_topic` and remove dangling pronouns.
+    if is_referential {
+        if let Some(topic) = active_topic {
+            let aspect = strip_referential_pronouns(&cleaned_question);
+            let combined = if aspect.is_empty() {
+                topic.to_string()
+            } else if aspect.to_lowercase().contains(&topic.to_lowercase()) {
+                aspect
+            } else {
+                format!("{topic} {aspect}")
+            };
+            return Some(combined);
+        }
+    }
+
+    if cleaned_question.len() >= 2 {
+        Some(cleaned_question)
+    } else {
+        None
+    }
+}
+
+/// Ensures model-initiated `web_search` tool calls also resolve pronouns ("its cast" -> "Avengers Doomsday cast").
+pub fn contextualize_tool_query(raw_query: &str, active_topic: Option<&str>) -> String {
+    let trimmed = raw_query.trim();
+    let Some(topic) = active_topic else {
+        return trimmed.to_string();
+    };
+    if trimmed.to_lowercase().contains(&topic.to_lowercase()) {
+        return trimmed.to_string();
+    }
+    if has_referential_pronoun(trimmed) || is_pure_continuation_phrase(trimmed) || trimmed.split_whitespace().count() <= 2 && !has_named_entity_cue(trimmed) {
+        let aspect = strip_referential_pronouns(trimmed);
+        if aspect.is_empty() {
+            topic.to_string()
+        } else {
+            format!("{topic} {aspect}")
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn has_referential_pronoun(text: &str) -> bool {
+    let referentials = [
+        "it", "its", "it's", "that", "this", "these", "those", "they", "them", "their", "theirs",
+        "he", "him", "his", "she", "her", "hers", "there",
+    ];
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .any(|w| referentials.iter().any(|r| w.eq_ignore_ascii_case(r)))
+}
+
+fn starts_with_followup_cue(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    let cues = [
+        "and ",
+        "also ",
+        "but ",
+        "so ",
+        "what about ",
+        "how about ",
+        "what else",
+        "who else",
+        "where else",
+        "who is the ",
+        "what is the ",
+        "when is the ",
+        "when did the ",
+        "who directed",
+        "how much ",
+        "why did ",
+        "why was ",
+        "is there ",
+    ];
+    cues.iter().any(|c| lower.starts_with(c))
+}
+
+fn is_pure_continuation_phrase(text: &str) -> bool {
+    let filler = [
+        "tell", "me", "more", "about", "it", "its", "that", "this", "them", "him", "her", "info",
+        "information", "details", "detail", "please", "can", "could", "you", "give", "share",
+        "explain", "elaborate", "further", "on", "go", "continue", "what", "else", "anything",
+        "other", "things", "know", "some",
+    ];
+    let remaining: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .filter(|w| !filler.iter().any(|f| w.eq_ignore_ascii_case(f)))
+        .collect();
+    remaining.is_empty()
+}
+
+fn has_named_entity_cue(text: &str) -> bool {
+    text.split_whitespace().enumerate().any(|(idx, w)| {
         let clean = w.trim_matches(|c: char| !c.is_alphanumeric());
         if clean.is_empty() {
             return false;
@@ -212,62 +422,83 @@ pub fn detect_proactive_web_query(user_text: &str) -> Option<String> {
                 .next()
                 .map(|c| c.is_ascii_uppercase())
                 .unwrap_or(false);
-        is_year || is_acronym || is_proper_after_first
-    });
+        let has_digit_model = clean.chars().any(|c| c.is_ascii_digit()) && idx > 0;
+        is_year || is_acronym || is_proper_after_first || has_digit_model
+    })
+}
 
-    let question_like = trimmed.ends_with('?')
-        || ["what ", "who ", "where ", "when ", "is ", "are ", "was ", "did ", "has "]
-            .iter()
-            .any(|q| lower.starts_with(q));
-
-    if !matched_trigger && !(question_like && has_entity_or_year) {
-        return None;
-    }
-
-    let mut query = trimmed
+fn strip_conversational_lead(text: &str) -> String {
+    let mut s = text
+        .trim()
         .trim_matches(|c: char| matches!(c, '?' | '.' | '!'))
         .trim()
         .to_string();
 
-    for prefix in [
+    let prefixes = [
+        "can you tell me more about ",
         "can you tell me about ",
         "could you tell me about ",
         "please tell me about ",
+        "tell me more about ",
         "tell me about ",
+        "give me more information about ",
+        "give me information about ",
+        "what can you tell me about ",
         "can you look up ",
         "please look up ",
         "look up ",
         "search for ",
+        "what about ",
+        "how about ",
         "do you know when ",
         "do you know ",
-    ] {
-        if query
-            .get(..prefix.len())
-            .map(|s| s.eq_ignore_ascii_case(prefix))
-            .unwrap_or(false)
+    ];
+
+    for p in prefixes {
+        if s.len() >= p.len() && s.is_char_boundary(p.len()) && s[..p.len()].eq_ignore_ascii_case(p)
         {
-            query = query[prefix.len()..].trim().to_string();
+            s = s[p.len()..].trim().to_string();
             break;
         }
     }
+    s
+}
 
-    if query.len() >= 2 {
-        Some(query)
+fn strip_referential_pronouns(text: &str) -> String {
+    let drop_words = [
+        "it", "its", "it's", "that", "this", "these", "those", "they", "them", "their", "he",
+        "him", "his", "she", "her", "also", "too",
+    ];
+    text.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, '?' | '.' | '!' | ',')))
+        .filter(|w| !w.is_empty())
+        .filter(|w| !drop_words.iter().any(|d| w.eq_ignore_ascii_case(d)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Extracts a clean topic phrase from a user turn (works for both capitalized and all-lowercase typing).
+pub fn extract_topic_phrase(raw_text: &str) -> Option<String> {
+    let stripped = strip_conversational_lead(raw_text);
+    let entity = extract_wikipedia_entity_query(&stripped);
+    let cleaned = strip_referential_pronouns(&entity);
+    let word_count = cleaned.split_whitespace().count();
+    if cleaned.len() >= 2 && (1..=8).contains(&word_count) {
+        Some(cleaned)
     } else {
         None
     }
 }
 
-/// Strips conversational filler and launch/question verbs so Wikipedia `srsearch` resolves
-/// core titles accurately (e.g., "when GTA 6 launched" -> "GTA 6" -> "Grand Theft Auto VI").
 fn extract_wikipedia_entity_query(raw_query: &str) -> String {
     let stopwords = [
         "when", "what", "who", "where", "which", "how", "why", "did", "does", "do", "was", "were",
         "is", "are", "has", "have", "had", "will", "would", "can", "could", "launch", "launched",
         "launches", "launching", "release", "released", "releases", "releasing", "date", "time",
         "come", "came", "coming", "out", "yet", "now", "already", "happen", "happened", "tell",
-        "me", "about", "the", "a", "an", "in", "on", "for", "of", "to", "its", "exact", "official",
-        "theaters", "theatres", "console", "consoles", "latest", "status", "update",
+        "me", "more", "info", "information", "details", "about", "the", "a", "an", "in", "on",
+        "for", "of", "to", "its", "exact", "official", "theaters", "theatres", "console",
+        "consoles", "latest", "status", "update", "please", "and",
     ];
 
     let kept: Vec<&str> = raw_query
@@ -287,13 +518,12 @@ fn extract_wikipedia_entity_query(raw_query: &str) -> String {
 
 // ---------------- RUST CHRONO DATE-TENSE ANALYZER ----------------
 
-/// Scans retrieved web/Wikipedia/news text for concrete dates and compares each date against
-/// `Local::now().date_naive()` so small local models don't parrot stale "will launch" phrasing.
 fn extract_and_annotate_dates(text: &str) -> Vec<String> {
     let today = Local::now().date_naive();
     let tokens: Vec<&str> = text
         .split(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | ';' | '|' | '(' | ')' | '[' | ']' | '"' | '\'' | '/')
+            c.is_whitespace()
+                || matches!(c, ',' | ';' | '|' | '(' | ')' | '[' | ']' | '"' | '\'' | '/')
         })
         .map(|w| w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-'))
         .filter(|w| !w.is_empty())
@@ -302,7 +532,6 @@ fn extract_and_annotate_dates(text: &str) -> Vec<String> {
     let mut exact_dates = BTreeSet::new();
     let mut month_years = BTreeSet::new();
 
-    // 1. ISO YYYY-MM-DD tokens
     for &tok in &tokens {
         if tok.len() == 10 && tok.as_bytes()[4] == b'-' && tok.as_bytes()[7] == b'-' {
             if let Ok(d) = NaiveDate::parse_from_str(tok, "%Y-%m-%d") {
@@ -313,7 +542,6 @@ fn extract_and_annotate_dates(text: &str) -> Vec<String> {
         }
     }
 
-    // 2. "Month DD YYYY" and "DD Month YYYY"
     for w in tokens.windows(3) {
         if let (Some(m), Some(d), Some(y)) = (
             parse_month_name(w[0]),
@@ -338,7 +566,6 @@ fn extract_and_annotate_dates(text: &str) -> Vec<String> {
         }
     }
 
-    // 3. "Month YYYY" when no exact day was provided for that month
     for w in tokens.windows(2) {
         if let (Some(m), Some(y)) = (parse_month_name(w[0]), parse_year_number(w[1])) {
             if (today.year() - 3..=today.year() + 5).contains(&y) {
@@ -350,41 +577,37 @@ fn extract_and_annotate_dates(text: &str) -> Vec<String> {
     let mut notes = Vec::new();
     let today_iso = today.format("%Y-%m-%d").to_string();
 
-    for date in exact_dates.iter().rev().take(8) {
+    for date in exact_dates.iter().rev().take(6) {
         let diff = date.signed_duration_since(today).num_days();
         let human = date.format("%B %d, %Y").to_string();
         let iso = date.format("%Y-%m-%d").to_string();
 
         if diff < 0 {
-            let days_ago = -diff;
             notes.push(format!(
-                "{human} ({iso}) -> IN THE PAST ({days_ago} days ago, BEFORE today {today_iso}). This date has ALREADY PASSED — convert older 'will launch' / 'set to launch' articles into PAST TENSE ('launched on', 'was released on')."
+                "- {human} ({iso}): IN THE PAST ({} days ago, before {today_iso}) -> use past tense ('launched', 'released').",
+                -diff
             ));
         } else if diff == 0 {
             notes.push(format!(
-                "{human} ({iso}) -> TODAY ({today_iso}). Use present tense ('launches today', 'is happening today')."
+                "- {human} ({iso}): TODAY ({today_iso}) -> use present tense."
             ));
         } else {
             notes.push(format!(
-                "{human} ({iso}) -> IN THE FUTURE (in {diff} days, AFTER today {today_iso}). Has NOT happened yet — use future tense."
+                "- {human} ({iso}): IN THE FUTURE (in {diff} days, after {today_iso}) -> use future tense."
             ));
         }
     }
 
-    for (y, m) in month_years.into_iter().rev().take(4) {
+    for (y, m) in month_years.into_iter().rev().take(3) {
         if exact_dates.iter().any(|d| d.year() == y && d.month() == m) {
             continue;
         }
         if let Some(first_of_month) = NaiveDate::from_ymd_opt(y, m, 1) {
             let label = first_of_month.format("%B %Y").to_string();
             if (y, m) < (today.year(), today.month()) {
-                notes.push(format!(
-                    "{label} -> PAST MONTH (already ended before today {today_iso}). Use past tense."
-                ));
+                notes.push(format!("- {label}: PAST MONTH -> use past tense."));
             } else if (y, m) > (today.year(), today.month()) {
-                notes.push(format!(
-                    "{label} -> FUTURE MONTH (after today {today_iso}). Use future tense."
-                ));
+                notes.push(format!("- {label}: FUTURE MONTH -> use future tense."));
             }
         }
     }
@@ -473,9 +696,9 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "value": { "type": "number", "description": "Numeric amount to convert" },
-                        "from_unit": { "type": "string", "description": "Source unit, e.g. 'km', 'lb', 'c', 'cup'" },
-                        "to_unit": { "type": "string", "description": "Target unit, e.g. 'mi', 'kg', 'f', 'ml'" }
+                        "value": { "type": "number" },
+                        "from_unit": { "type": "string" },
+                        "to_unit": { "type": "string" }
                     },
                     "required": ["value", "from_unit", "to_unit"]
                 }
@@ -490,8 +713,8 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["add", "list", "complete", "delete"] },
-                        "task": { "type": "string", "description": "Task text or matching keyword/ID" },
-                        "category": { "type": "string", "description": "Optional group like 'general', 'shopping', or 'work'" }
+                        "task": { "type": "string" },
+                        "category": { "type": "string" }
                     },
                     "required": ["action"]
                 }
@@ -506,7 +729,7 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["save", "list", "delete"] },
-                        "content": { "type": "string", "description": "Note text for 'save', or keyword filter" }
+                        "content": { "type": "string" }
                     },
                     "required": ["action"]
                 }
@@ -519,11 +742,11 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search live web pages, full Wikipedia lead summaries, and recent news with present-day timeline checks. Call for games, movies, launch/release dates, people, products, prices, or factual questions.",
+                "description": "Search live web pages, Wikipedia summaries, and recent news. Always include the full subject name from conversation history rather than pronouns like 'it'.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Concise search query, e.g. 'GTA 6 release date' or 'Avengers Doomsday'" }
+                        "query": { "type": "string", "description": "Self-contained search query including the topic name, e.g. 'GTA 6 PC release' or 'Avengers Doomsday cast'" }
                     },
                     "required": ["query"]
                 }
@@ -537,9 +760,7 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
                 "description": "Fetch live recent news headlines and publication dates on any topic.",
                 "parameters": {
                     "type": "object",
-                    "properties": {
-                        "topic": { "type": "string", "description": "News topic, e.g. 'GTA 6' or 'technology'" }
-                    },
+                    "properties": { "topic": { "type": "string" } },
                     "required": ["topic"]
                 }
             }
@@ -679,6 +900,7 @@ pub async fn execute_tool(
     http: &reqwest::Client,
     name: &str,
     args: &Value,
+    active_topic: Option<&str>,
 ) -> String {
     match name {
         "get_current_datetime" => run_datetime(),
@@ -704,12 +926,14 @@ pub async fn execute_tool(
             run_notes(app, action, content).await
         }
         "web_search" | "search_reference" => {
-            let query = args["query"].as_str().unwrap_or("");
-            run_web_search(http, query).await
+            let raw_q = args["query"].as_str().unwrap_or("");
+            let resolved_q = contextualize_tool_query(raw_q, active_topic);
+            run_web_search(http, &resolved_q).await
         }
         "get_latest_news" => {
-            let topic = args["topic"].as_str().unwrap_or("");
-            run_latest_news(http, topic).await
+            let raw_t = args["topic"].as_str().unwrap_or("");
+            let resolved_t = contextualize_tool_query(raw_t, active_topic);
+            run_latest_news(http, &resolved_t).await
         }
         "read_webpage" => {
             let url = args["url"].as_str().unwrap_or("");
@@ -736,75 +960,79 @@ pub async fn execute_tool(
     }
 }
 
-// ---------------- 1. 3-WAY LIVE WEB SEARCH + PRESENT-DAY TIMELINE CHECK ----------------
+// ---------------- 1. COMPACT PLAIN-TEXT 3-WAY WEB SEARCH ----------------
 
 pub async fn run_web_search(http: &reqwest::Client, query: &str) -> String {
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return json!({ "error": "Search query is empty." }).to_string();
+        return "Search query was empty.".to_string();
     }
 
     let entity_query = extract_wikipedia_entity_query(trimmed);
 
-    // Fetch DuckDuckGo web results, Wikipedia lead extract (with cleaned entity), and recent Google News concurrently
     let (ddg_results, wiki_extract, recent_news) = tokio::join!(
         fetch_duckduckgo_results(http, trimmed),
         fetch_wikipedia_extract(http, &entity_query),
-        fetch_news_items(http, &entity_query, 4)
+        fetch_news_items(http, &entity_query, 3)
     );
 
     if ddg_results.is_empty() && wiki_extract.is_none() && recent_news.is_empty() {
-        return json!({
-            "query": trimmed,
-            "error": "No live web results returned (check internet connection)."
-        })
-        .to_string();
+        return format!("No live web results returned for \"{trimmed}\" (check internet connection).");
     }
 
-    // Collect text across all 3 sources and compute exact past/present/future date labels
     let mut combined_text = String::new();
-    if let Some(ref w) = wiki_extract {
-        if let Some(s) = w["summary"].as_str() {
-            combined_text.push_str(s);
-            combined_text.push(' ');
-        }
+    if let Some((_, ref summary)) = wiki_extract {
+        combined_text.push_str(summary);
+        combined_text.push(' ');
     }
-    for item in &ddg_results {
-        if let Some(t) = item["title"].as_str() {
-            combined_text.push_str(t);
-            combined_text.push(' ');
-        }
-        if let Some(s) = item["snippet"].as_str() {
-            combined_text.push_str(s);
-            combined_text.push(' ');
-        }
+    for (title, snippet) in &ddg_results {
+        combined_text.push_str(title);
+        combined_text.push(' ');
+        combined_text.push_str(snippet);
+        combined_text.push(' ');
     }
-    for n in &recent_news {
-        if let Some(h) = n["headline"].as_str() {
-            combined_text.push_str(h);
-            combined_text.push(' ');
-        }
-        if let Some(p) = n["published"].as_str() {
-            combined_text.push_str(p);
-            combined_text.push(' ');
-        }
+    for (headline, pub_date, _) in &recent_news {
+        combined_text.push_str(headline);
+        combined_text.push(' ');
+        combined_text.push_str(pub_date);
+        combined_text.push(' ');
     }
 
-    let now = Local::now();
     let timeline_notes = extract_and_annotate_dates(&combined_text);
+    let mut out = String::with_capacity(2200);
 
-    json!({
-        "current_system_date": now.format("%A, %B %d, %Y (%Y-%m-%d)").to_string(),
-        "timeline_check_relative_to_today": timeline_notes,
-        "query": trimmed,
-        "wikipedia_detailed_summary": wiki_extract,
-        "recent_news_headlines": recent_news,
-        "web_results": ddg_results
-    })
-    .to_string()
+    if !timeline_notes.is_empty() {
+        out.push_str("Timeline check relative to today:\n");
+        for note in timeline_notes {
+            out.push_str(&note);
+            out.push('\n');
+        }
+    }
+
+    if let Some((title, summary)) = wiki_extract {
+        let concise_wiki = truncate_str_safe(&summary, 1300);
+        out.push_str(&format!("Wikipedia ({title}): {concise_wiki}\n"));
+    }
+
+    if !recent_news.is_empty() {
+        out.push_str("Recent News:\n");
+        for (headline, pub_date, source) in recent_news {
+            out.push_str(&format!("- {headline} ({source}, {pub_date})\n"));
+        }
+    }
+
+    if !ddg_results.is_empty() {
+        out.push_str("Web Snippets:\n");
+        for (title, snippet) in ddg_results.into_iter().take(4) {
+            let short_snip = truncate_str_safe(&snippet, 220);
+            out.push_str(&format!("- {title}: {short_snip}\n"));
+        }
+    }
+
+    out.trim().to_string()
 }
 
-async fn fetch_duckduckgo_results(http: &reqwest::Client, query: &str) -> Vec<Value> {
+async fn fetch_duckduckgo_results(http: &reqwest::Client, query: &str) -> Vec<(String, String)> {
     let url = format!("https://html.duckduckgo.com/html/?q={}", url_encode(query));
     let Ok(resp) = http
         .get(&url)
@@ -824,7 +1052,7 @@ async fn fetch_duckduckgo_results(http: &reqwest::Client, query: &str) -> Vec<Va
         return Vec::new();
     };
 
-    parse_ddg_html(&html, 5)
+    parse_ddg_html(&html, 4)
 }
 
 fn truncate_str_safe(s: &str, max_chars: usize) -> &str {
@@ -834,7 +1062,7 @@ fn truncate_str_safe(s: &str, max_chars: usize) -> &str {
     }
 }
 
-fn parse_ddg_html(html: &str, limit: usize) -> Vec<Value> {
+fn parse_ddg_html(html: &str, limit: usize) -> Vec<(String, String)> {
     let mut results = Vec::new();
     let mut cursor = html;
 
@@ -843,7 +1071,6 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<Value> {
             break;
         };
         let after_class = &cursor[a_idx..];
-
         let Some(tag_close) = after_class.find('>') else {
             break;
         };
@@ -868,17 +1095,14 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<Value> {
                     .or_else(|| s_body.find("</span>"))
                 {
                     Some(end_pos) => &s_body[..end_pos],
-                    None => truncate_str_safe(s_body, 420),
+                    None => truncate_str_safe(s_body, 360),
                 };
                 snippet = clean_html_text(raw_slice);
             }
         }
 
         if !title.is_empty() && !snippet.is_empty() {
-            results.push(json!({
-                "title": title,
-                "snippet": snippet
-            }));
+            results.push((title, snippet));
         }
 
         cursor = rest;
@@ -887,7 +1111,10 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<Value> {
     results
 }
 
-async fn fetch_wikipedia_extract(http: &reqwest::Client, entity_query: &str) -> Option<Value> {
+async fn fetch_wikipedia_extract(
+    http: &reqwest::Client,
+    entity_query: &str,
+) -> Option<(String, String)> {
     let search_url = format!(
         "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit=2&utf8=1&format=json",
         url_encode(entity_query)
@@ -907,7 +1134,7 @@ async fn fetch_wikipedia_extract(http: &reqwest::Client, entity_query: &str) -> 
     }
 
     let extract_url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=2400&redirects=1&titles={}&format=json",
+        "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=1800&redirects=1&titles={}&format=json",
         url_encode(title)
     );
 
@@ -920,21 +1147,23 @@ async fn fetch_wikipedia_extract(http: &reqwest::Client, entity_query: &str) -> 
     let ext_json: Value = ext_resp.json().await.ok()?;
     let pages = ext_json["query"]["pages"].as_object()?;
     let (_, page_obj) = pages.iter().next()?;
-    let extract_text = page_obj["extract"].as_str().unwrap_or("").trim();
+    let extract_text = page_obj["extract"].as_str().unwrap_or("").trim().to_string();
 
     if extract_text.is_empty() {
         return None;
     }
 
-    Some(json!({
-        "title": page_obj["title"].as_str().unwrap_or(title),
-        "summary": extract_text
-    }))
+    let resolved_title = page_obj["title"].as_str().unwrap_or(title).to_string();
+    Some((resolved_title, extract_text))
 }
 
-// ---------------- 2. LATEST NEWS (Google News RSS + Date Check) ----------------
+// ---------------- 2. LATEST NEWS ----------------
 
-async fn fetch_news_items(http: &reqwest::Client, topic: &str, max_items: usize) -> Vec<Value> {
+async fn fetch_news_items(
+    http: &reqwest::Client,
+    topic: &str,
+    max_items: usize,
+) -> Vec<(String, String, String)> {
     let trimmed = topic.trim();
     let feed_url = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("top") {
         "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en".to_string()
@@ -945,15 +1174,9 @@ async fn fetch_news_items(http: &reqwest::Client, topic: &str, max_items: usize)
         )
     };
 
-    let Ok(resp) = http
-        .get(&feed_url)
-        .timeout(Duration::from_secs(7))
-        .send()
-        .await
-    else {
+    let Ok(resp) = http.get(&feed_url).timeout(Duration::from_secs(7)).send().await else {
         return Vec::new();
     };
-
     let Ok(xml) = resp.text().await else {
         return Vec::new();
     };
@@ -970,16 +1193,12 @@ async fn fetch_news_items(http: &reqwest::Client, topic: &str, max_items: usize)
         };
         let item_xml = &after_start[..end];
 
-        let title = extract_xml_tag(item_xml, "title");
+        let title = clean_html_text(&extract_xml_tag(item_xml, "title"));
         let pub_date = extract_xml_tag(item_xml, "pubDate");
-        let source = extract_xml_tag(item_xml, "source");
+        let source = clean_html_text(&extract_xml_tag(item_xml, "source"));
 
         if !title.is_empty() {
-            headlines.push(json!({
-                "headline": clean_html_text(&title),
-                "published": pub_date,
-                "source": clean_html_text(&source)
-            }));
+            headlines.push((title, pub_date, source));
         }
         rest = &after_start[end + 7..];
     }
@@ -989,31 +1208,27 @@ async fn fetch_news_items(http: &reqwest::Client, topic: &str, max_items: usize)
 
 async fn run_latest_news(http: &reqwest::Client, topic: &str) -> String {
     let trimmed = topic.trim();
-    let headlines = fetch_news_items(http, trimmed, 7).await;
+    let headlines = fetch_news_items(http, trimmed, 6).await;
     if headlines.is_empty() {
-        return json!({ "error": "Could not reach live news feed (computer may be offline)." })
-            .to_string();
+        return "Could not reach live news feed (computer may be offline).".to_string();
     }
 
     let mut combined = String::new();
-    for h in &headlines {
-        if let Some(t) = h["headline"].as_str() {
-            combined.push_str(t);
-            combined.push(' ');
-        }
-        if let Some(p) = h["published"].as_str() {
-            combined.push_str(p);
-            combined.push(' ');
-        }
+    let mut out = String::new();
+    for (title, pub_date, source) in &headlines {
+        combined.push_str(title);
+        combined.push(' ');
+        combined.push_str(pub_date);
+        combined.push(' ');
+        out.push_str(&format!("- {title} ({source}, {pub_date})\n"));
     }
 
-    json!({
-        "current_system_date": Local::now().format("%A, %B %d, %Y (%Y-%m-%d)").to_string(),
-        "timeline_check_relative_to_today": extract_and_annotate_dates(&combined),
-        "topic": if trimmed.is_empty() { "Top Headlines" } else { trimmed },
-        "headlines": headlines
-    })
-    .to_string()
+    let notes = extract_and_annotate_dates(&combined);
+    if notes.is_empty() {
+        out
+    } else {
+        format!("Timeline check:\n{}\nHeadlines:\n{}", notes.join("\n"), out)
+    }
 }
 
 fn extract_xml_tag(xml: &str, tag: &str) -> String {
@@ -1065,11 +1280,10 @@ async fn run_read_webpage(http: &reqwest::Client, url: &str) -> String {
     let without_scripts = remove_tag_blocks(&raw_html, "script");
     let without_styles = remove_tag_blocks(&without_scripts, "style");
     let plain = clean_html_text(&without_styles);
-    let excerpt: String = plain.chars().take(3500).collect();
+    let excerpt: String = plain.chars().take(3200).collect();
 
     json!({
-        "current_system_date": Local::now().format("%A, %B %d, %Y (%Y-%m-%d)").to_string(),
-        "timeline_check_relative_to_today": extract_and_annotate_dates(&excerpt),
+        "timeline_check": extract_and_annotate_dates(&excerpt),
         "url": trimmed,
         "content_excerpt": excerpt
     })
@@ -1113,9 +1327,6 @@ async fn run_currency_conversion(
     if from == to {
         return json!({
             "amount": amount,
-            "from": from,
-            "to": to,
-            "rate": 1.0,
             "converted_amount": format!("{amount:.2} {to}")
         })
         .to_string();
@@ -1147,7 +1358,6 @@ async fn run_currency_conversion(
         return json!({ "error": "Exchange rate missing in response." }).to_string();
     };
     let converted = amount * rate;
-    let date = data["date"].as_str().unwrap_or("latest");
 
     json!({
         "amount": amount,
@@ -1155,7 +1365,7 @@ async fn run_currency_conversion(
         "to_currency": to,
         "exchange_rate": rate,
         "converted_amount": format!("{converted:.2} {to}"),
-        "reference_date": date
+        "reference_date": data["date"].as_str().unwrap_or("latest")
     })
     .to_string()
 }
@@ -1207,13 +1417,11 @@ fn run_unit_conversion(value: f64, from_raw: &str, to_raw: &str) -> String {
             "yd" => Some(("length", 0.9144)),
             "ft" => Some(("length", 0.3048)),
             "in" => Some(("length", 0.0254)),
-
             "g" => Some(("weight", 1.0)),
             "kg" => Some(("weight", 1000.0)),
             "mg" => Some(("weight", 0.001)),
             "lb" => Some(("weight", 453.59237)),
             "oz" => Some(("weight", 28.349523)),
-
             "ml" => Some(("volume", 1.0)),
             "l" => Some(("volume", 1000.0)),
             "gal" => Some(("volume", 3785.4118)),
@@ -1221,7 +1429,6 @@ fn run_unit_conversion(value: f64, from_raw: &str, to_raw: &str) -> String {
             "tbsp" => Some(("volume", 14.786765)),
             "tsp" => Some(("volume", 4.9289216)),
             "fl_oz" => Some(("volume", 29.57353)),
-
             "kmh" => Some(("speed", 1.0)),
             "mph" => Some(("speed", 1.609344)),
             "ms" => Some(("speed", 3.6)),
@@ -1243,7 +1450,7 @@ fn run_unit_conversion(value: f64, from_raw: &str, to_raw: &str) -> String {
             .to_string()
         }
         _ => json!({
-            "error": format!("Cannot convert between '{from_raw}' and '{to_raw}'. Check unit names.")
+            "error": format!("Cannot convert between '{from_raw}' and '{to_raw}'.")
         })
         .to_string(),
     }
@@ -1281,7 +1488,7 @@ fn canonical_unit(raw: &str) -> &'static str {
     }
 }
 
-// ---------------- 6. ENGLISH DICTIONARY & SYNONYMS ----------------
+// ---------------- 6. ENGLISH DICTIONARY ----------------
 
 async fn run_define_word(http: &reqwest::Client, word: &str) -> String {
     let clean = word.trim().to_lowercase();
@@ -1293,22 +1500,18 @@ async fn run_define_word(http: &reqwest::Client, word: &str) -> String {
         "https://api.dictionaryapi.dev/api/v2/entries/en/{}",
         url_encode(&clean)
     );
-
     let Ok(resp) = http.get(&url).timeout(Duration::from_secs(6)).send().await else {
         return json!({ "error": "Dictionary lookup unavailable offline." }).to_string();
     };
-
     let Ok(data) = resp.json::<Value>().await else {
         return json!({ "error": "Could not parse dictionary response." }).to_string();
     };
-
     let Some(entry) = data.as_array().and_then(|a| a.first()) else {
         return json!({ "error": format!("No dictionary entry found for '{clean}'.") }).to_string();
     };
 
     let phonetic = entry["phonetic"].as_str().unwrap_or("");
     let mut meanings_summary = Vec::new();
-
     if let Some(meanings) = entry["meanings"].as_array() {
         for m in meanings.iter().take(3) {
             let pos = m["partOfSpeech"].as_str().unwrap_or("");
@@ -1330,7 +1533,6 @@ async fn run_define_word(http: &reqwest::Client, word: &str) -> String {
                 .as_array()
                 .map(|arr| arr.iter().filter_map(|s| s.as_str()).take(5).collect())
                 .unwrap_or_default();
-
             meanings_summary.push(json!({
                 "part_of_speech": pos,
                 "definitions": defs,
@@ -1372,11 +1574,7 @@ async fn run_tasks(app: &AppHandle, action: &str, task_text: &str, category: &st
     };
 
     let trimmed = task_text.trim();
-    let cat = if category.trim().is_empty() {
-        "general"
-    } else {
-        category.trim()
-    };
+    let cat = if category.trim().is_empty() { "general" } else { category.trim() };
 
     match action {
         "add" => {
