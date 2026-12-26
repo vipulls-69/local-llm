@@ -22,9 +22,9 @@ function formatSize(bytes: number): string {
 function formatEta(remainingBytes: number, speedBps: number): string | null {
   if (speedBps <= 0 || remainingBytes <= 0) return null;
   const secs = Math.ceil(remainingBytes / speedBps);
-  if (secs < 60) return `About ${secs}s left`;
+  if (secs < 60) return `~${secs}s left`;
   const mins = Math.ceil(secs / 60);
-  return `About ${mins} min left`;
+  return `~${mins} min left`;
 }
 
 export function ModelSetupCard({
@@ -45,84 +45,78 @@ export function ModelSetupCard({
   const eta = isDownloading ? formatEta(totalBytes - downloadedBytes, speedBps) : null;
 
   return (
-    <div className="setup-shell">
-      <div className="setup-card">
-        <span className="pill">One-Time Setup</span>
-        <h1>Welcome to your Personal Assistant</h1>
-        <p className="muted">
-          Download the offline assistant pack ({formatSize(totalBytes)}) once to get started. After
-          setup, your chats, notes, and calculations run privately right on your computer.
-        </p>
+    <div className="craft-root">
+      <div className="ambient-glow" aria-hidden="true" />
 
-        <div className="benefit-list">
-          <div className="benefit-item">
-            <strong>Private by design</strong>
-            <span>Your conversations and saved notes stay on your computer.</span>
+      <div className="setup-shell">
+        <div className="setup-card">
+          <div className="brand-logo-row">
+            <span className="craft-logo-box" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+                <circle cx="8.2" cy="12" r="4.2" fill="white" />
+                <circle cx="15.8" cy="12" r="4.2" fill="white" />
+              </svg>
+            </span>
+            <span className="craft-brand-text">CraftGPT</span>
           </div>
-          <div className="benefit-item">
-            <strong>Works offline</strong>
-            <span>Everyday writing, date &amp; time, math, and reminders work without Wi-Fi.</span>
-          </div>
-          <div className="benefit-item">
-            <strong>Gentle on battery &amp; memory</strong>
-            <span>Automatically rests in the background when you aren't chatting.</span>
-          </div>
-        </div>
 
-        {(isDownloading || hasPartial || downloadStatus === "verifying") && (
-          <div className="progress-box">
-            <div className="progress-meta">
-              <span>
-                {downloadStatus === "verifying"
-                  ? "Finishing setup and checking files..."
-                  : `${formatSize(downloadedBytes)} of ${formatSize(totalBytes)} (${pct}%)`}
-              </span>
-              <span>
-                {eta
-                  ? eta
-                  : isDownloading && speedBps > 0
-                  ? `${(speedBps / (1024 * 1024)).toFixed(1)} MB/s`
-                  : ""}
-              </span>
+          <h1>Set up your private assistant</h1>
+          <p className="muted">
+            Download the offline assistant engine ({formatSize(totalBytes)}) once. Everything runs
+            locally on your computer with zero subscriptions.
+          </p>
+
+          {(isDownloading || hasPartial || downloadStatus === "verifying") && (
+            <div className="progress-box">
+              <div className="progress-meta">
+                <span>
+                  {downloadStatus === "verifying"
+                    ? "Finishing setup and verifying files..."
+                    : `${formatSize(downloadedBytes)} of ${formatSize(totalBytes)} (${pct}%)`}
+                </span>
+                <span>
+                  {eta
+                    ? eta
+                    : isDownloading && speedBps > 0
+                    ? `${(speedBps / (1024 * 1024)).toFixed(1)} MB/s`
+                    : ""}
+                </span>
+              </div>
+              <div className="progress-track">
+                <div className="progress-fill" style={{ width: `${pct}%` }} />
+              </div>
             </div>
-            <div className="progress-track">
-              <div className="progress-fill" style={{ width: `${pct}%` }} />
-            </div>
-          </div>
-        )}
-
-        {error && (
-          <div className="error-banner">
-            <div>{error.summary}</div>
-            <button
-              type="button"
-              className="btn-tech-toggle"
-              onClick={() => setShowTechDetail((v) => !v)}
-            >
-              {showTechDetail ? "Hide technical details" : "Technical details"}
-            </button>
-            {showTechDetail && <pre className="tech-detail">{error.detail}</pre>}
-          </div>
-        )}
-
-        <div className="actions">
-          {!isDownloading ? (
-            <button className="btn-primary btn-full" onClick={onStartOrResume}>
-              {hasPartial
-                ? `Continue Setup (${pct}%)`
-                : error
-                ? "Try Again"
-                : "Set Up Assistant"}
-            </button>
-          ) : (
-            <button
-              className="btn-secondary btn-full"
-              onClick={onPause}
-              disabled={downloadStatus === "verifying"}
-            >
-              Pause Download
-            </button>
           )}
+
+          {error && (
+            <div className="error-banner">
+              <div>{error.summary}</div>
+              <button
+                type="button"
+                className="btn-tech-toggle"
+                onClick={() => setShowTechDetail((v) => !v)}
+              >
+                {showTechDetail ? "Hide technical details" : "Technical details"}
+              </button>
+              {showTechDetail && <pre className="tech-detail">{error.detail}</pre>}
+            </div>
+          )}
+
+          <div className="actions">
+            {!isDownloading ? (
+              <button className="btn-dark btn-full" onClick={onStartOrResume}>
+                {hasPartial ? `Continue Setup (${pct}%)` : error ? "Try Again" : "Download & Start"}
+              </button>
+            ) : (
+              <button
+                className="btn-pill btn-full"
+                onClick={onPause}
+                disabled={downloadStatus === "verifying"}
+              >
+                Pause Download
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>
