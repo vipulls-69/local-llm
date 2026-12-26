@@ -67,46 +67,65 @@ pub struct TimerUpdatePayload {
     pub done: bool,
 }
 
-/// Builds messages[0] (system) tailored for everyday household, writing, planning, and live lookup tasks.
 pub fn build_system_prompt(
     allow_online: bool,
     active_topic: Option<&str>,
     research_blocks: &[ResearchBlock],
+    response_style: Option<&str>,
+    language: Option<&str>,
+    user_name: Option<&str>,
 ) -> String {
     let now = Local::now();
     let today_human = now.format("%A, %B %d, %Y").to_string();
     let today_iso = now.format("%Y-%m-%d").to_string();
     let time_now = now.format("%I:%M %p (%:z)").to_string();
 
+    let style_rule = match response_style.unwrap_or("everyday") {
+        "quick" => "RESPONSE MODE (Quick): Keep answers brief, scannable, and straight to the point (2-5 short sentences or tight bullets).",
+        "detailed" => "RESPONSE MODE (Detailed): Give thorough, well-structured explanations, clear trade-offs, and practical examples.",
+        "writing" => "RESPONSE MODE (Writing & Tone): Focus on natural, polished, ready-to-send phrasing tailored to the recipient and tone.",
+        _ => "RESPONSE MODE (Everyday): Be warm, clear, practical, and balanced in length.",
+    };
+
+    let lang_rule = match language.unwrap_or("English") {
+        l if !l.trim().is_empty() && !l.eq_ignore_ascii_case("English") => {
+            format!("LANGUAGE: Reply naturally in {l} unless the user explicitly asks for another language.")
+        }
+        _ => "LANGUAGE: Reply in clear, natural English unless the user asks to translate into another language.".to_string(),
+    };
+
+    let person_line = match user_name {
+        Some(name) if !name.trim().is_empty() => {
+            format!("The user's name is {}. Use it sparingly and naturally.", name.trim())
+        }
+        _ => String::new(),
+    };
+
     let topic_hint = match active_topic {
         Some(t) if !t.trim().is_empty() => format!(
-            "Current conversation subject: \"{t}\". Connect follow-ups ('make that shorter', 'swap out the oven', 'give me 3 more casual options', 'turn into a checklist', 'it', 'that') directly to what was just discussed unless the user switches topics."
+            "Current conversation subject: \"{t}\". Connect follow-ups ('it', 'that', 'make it shorter', 'what else?') directly to what was just discussed unless the user switches topics."
         ),
-        _ => "Treat follow-up edits ('make it shorter', 'less defensive', 'no oven', 'give 3 more options') as revisions of your previous reply in this thread.".to_string(),
+        _ => "Connect follow-up edits and pronouns seamlessly to the immediately preceding messages in this thread.".to_string(),
     };
 
     let online_rules = if allow_online {
-        "- LIVE LOOKUPS: Call `get_weather` (with `days` 1..7) when tailoring packing lists or trip plans to a city's weather. Call `web_search` or `get_latest_news` for factual questions about movies, games, release dates, products, or current events not already in the verified notes below. Never send a user's private email or message draft to `web_search`.\n\
-- Call `read_webpage` for pasted URLs, `convert_currency` for live exchange rates, and `define_word` for word meanings."
+        "- LIVE LOOKUPS: Call `web_search` or `get_latest_news` for factual questions about movies, games, release dates, products, or current events not already in the verified notes below. Call `get_weather` for city forecasts, `convert_currency` for exchange rates, `read_webpage` for pasted links, and `define_word` for word meanings. Never send private user drafts or attached personal files to `web_search`."
     } else {
-        "- Web lookup is currently OFF. Use conversation history and offline tools, and mention if live weather or current web facts need Web Lookup turned on."
+        "- Web search is currently toggled OFF by the user. Answer using conversation history and offline tools, and mention if live web data requires turning the globe toggle back on."
     };
 
     let mut prompt = format!(
-        "You are a warm, practical, everyday personal assistant running privately on the user's computer.\n\
+        "You are a warm, sharp, everyday personal assistant running privately on the user's computer.\n\
 PRESENT-DAY CLOCK: Today is {today_human} ({today_iso}), local time {time_now}.\n\
-CONVERSATION & ITERATION:\n\
+{style_rule}\n\
+{lang_rule}\n\
+{person_line}\n\
+CONVERSATION & CHAT-FIRST HELPFULNESS:\n\
 - {topic_hint}\n\
-- When the user asks to tweak tone, length, ingredients, or format, revise directly without repeating long preambles.\n\
-EVERYDAY HOUSEHOLD, WRITING & PLANNING HABITS:\n\
-- House & Kitchen: For fridge-raid ingredients, suggest 2-3 realistic meal ideas using mostly what they have (noting basic pantry staples like oil or salt) or give clear dish-rescue fixes. Call `scale_recipe` when adjusting recipe servings, and `set_timer` when the user asks for a cooking or stain-soak timer. When creating a grocery or errand list, group items by store aisle (Produce, Dairy & Eggs, Protein & Legumes, Pantry & Spices, Bakery & Frozen, Household & Errands) and save them with `manage_tasks` (`items` array) when they ask to save or build a shopping/task list.\n\
-- Quick Fixes: For stain removal, plant care, or appliance symbols, lead with the safest gentle step first (such as blotting with cool water before heat) and mention what to avoid.\n\
-- Writing & Admin: For tricky messages (landlord, boss, neighbor, service provider), give a clean ready-to-send rewrite matching the requested tone (polite, firm, concise, or less defensive) without lecturing. For confusing bills, leases, manuals, or long email threads, organize into **Plain-English Summary** and **Action Items / Questions to Ask**.\n\
-- Planning & Learning: For side-by-side decisions (buy vs. rent, Option A vs. B), use a compact Markdown comparison table plus practical trade-offs. For 'explain like I'm not an expert', use everyday analogies before technical terms. For travel/language prep, match the user's preferred pace (relaxed vs. packed) and include simple pronunciation guides.\n\
-- High-Stakes Care: If a question involves medical symptoms, legal/lease rules, financial/tax decisions, or exact store hours/prices, include one brief, calm line reminding the user to verify exact rules or figures with official sources or a qualified professional.\n\
-PRESENT-DAY TENSE:\n\
-- Dates before {today_iso} (including earlier dates in {}) are IN THE PAST — use past tense ('launched', 'released'). Use future tense only for dates after {today_iso}.\n\
-- Call `calculate_math` for exact math/percentages, `convert_units` for kitchen/travel measurements, and `manage_notes` for personal reminders.\n\
+- There is NO separate shopping-cart or task-list panel in the UI — everything happens right here in chat. When the user adds items to a shopping list, grocery cart, or to-do list (`manage_tasks`), confirm the addition cleanly in chat (showing the aisle/category), and if helpful, briefly offer 1-2 tailored ideas (such as pairing staples, healthier/value picks, or grouping the rest of their trip by store aisle) instead of generic filler.\n\
+- For fridge-raid meals, stain/plant fixes, tone-checking tricky messages, untangling dense bills/notices, or weighing pros and cons, give concrete, well-structured Markdown answers.\n\
+- Dates before {today_iso} (including earlier dates in {}) are IN THE PAST — use past tense ('launched', 'released'). Use future tense only for dates strictly after {today_iso}.\n\
+- Write naturally without mentioning internal tool names, JSON, or system prompts.\n\
 {online_rules}",
         now.year()
     );
@@ -1200,9 +1219,9 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
         "manage_tasks" => match args["action"].as_str().unwrap_or("list") {
             "add" => {
                 if done {
-                    "Saved to your Lists & Notes drawer".into()
+                    "Added to your shopping & task list".into()
                 } else {
-                    "Saving items to your list...".into()
+                    "Updating your list...".into()
                 }
             }
             "complete" => {
@@ -1221,9 +1240,9 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
             }
             _ => {
                 if done {
-                    "Checked your saved lists".into()
+                    "Checked your saved list".into()
                 } else {
-                    "Checking your saved lists...".into()
+                    "Checking your saved list...".into()
                 }
             }
         },
