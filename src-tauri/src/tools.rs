@@ -1,17 +1,38 @@
 use chrono::{Datelike, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 use tokio::fs;
+
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+/// Compliant Wikimedia User-Agent with app version + project/contact info to avoid HTTP 403/429 blocks.
+const WIKIMEDIA_USER_AGENT: &str =
+    "PersonalAssistantDesktop/0.5.0 (https://github.com/local-ai-desk/app; support@localaidesk.example)";
 
 #[derive(Clone, Debug)]
 pub struct ResearchBlock {
     pub topic: String,
     pub query: String,
     pub summary: String,
+}
+
+#[derive(Clone, Debug)]
+struct WebHit {
+    title: String,
+    url: String,
+    snippet: String,
+    engine: &'static str,
+}
+
+#[derive(Clone, Debug)]
+struct WikiKnowledge {
+    title: String,
+    infobox_facts: Vec<(String, String)>,
+    lead_summary: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -44,13 +65,14 @@ pub fn build_system_prompt(
 
     let topic_hint = match active_topic {
         Some(t) if !t.trim().is_empty() => format!(
-            "Current conversation topic from recent turns: \"{t}\". If the user says 'it', 'that', 'this', 'they', 'he', 'she', or asks a short follow-up like 'tell me more', 'who directed it', or 'what about PC?', answer specifically about \"{t}\" unless they clearly introduce a new subject."
+            "Current conversation topic from recent turns: \"{t}\". If the user says 'it', 'that', 'this', 'they', 'he', 'she', or asks a short follow-up like 'tell me more', 'who directed it', or 'what about India?', answer specifically about \"{t}\" unless they introduce a new subject."
         ),
         _ => "Track the subject across previous messages so follow-up pronouns ('it', 'that', 'they', 'tell me more') connect seamlessly to what was just discussed.".to_string(),
     };
 
     let online_rules = if allow_online {
-        "- LIVE LOOKUPS: When the user asks about a new factual topic, movie, game, release date, person, product, or news story not already covered in the verified reference notes below, call `web_search` (or `get_latest_news`). When calling `web_search` on a follow-up, include the full topic name instead of pronouns like 'it'.\n\
+        "- LIVE LOOKUPS: When the user asks about a factual topic, movie, game, release date, person, product, score, or news story not already covered in the verified reference notes below, call `web_search` (or `get_latest_news`). Always include the full topic name instead of pronouns like 'it'.\n\
+- Distinguish actual release/event dates (found in Wikipedia Infobox `Release dates` or web facts) from news `[article published: ...]` timestamps — never report an article's publish timestamp as a product or movie launch date.\n\
 - Call `read_webpage` for pasted links, `convert_currency` for exchange rates, `define_word` for dictionary definitions, and `get_weather` for city weather."
     } else {
         "- Web lookup is currently OFF. Use conversation history and offline tools, and mention if live web confirmation needs Web Lookup turned on."
@@ -60,11 +82,12 @@ pub fn build_system_prompt(
         "You are a warm, natural, everyday personal assistant running privately on the user's computer.\n\
 PRESENT-DAY CLOCK: Today is {today_human} ({today_iso}), local time {time_now}.\n\
 CONVERSATION CONTINUITY:\n\
-- You are having a continuous multi-turn human conversation. Read the prior user and assistant messages carefully before replying.\n\
+- You are having a continuous multi-turn human conversation. Read prior user and assistant messages carefully before replying.\n\
 - {topic_hint}\n\
 - Do not repeat your entire previous answer when the user asks for more information — build naturally on what you already told them.\n\
-PRESENT-DAY TENSE RULE:\n\
-- Any date earlier than {today_iso} (including earlier dates in {}) is ALREADY IN THE PAST. When timeline notes mark a date as IN THE PAST, use past tense ('launched on', 'was released on') rather than copying old pre-release 'will launch' phrasing.\n\
+PRESENT-DAY TENSE & ACCURACY RULE:\n\
+- Prioritize exact dates, release dates, box office figures, and names from the VERIFIED REFERENCE FACTS below over your built-in training memory.\n\
+- Any date earlier than {today_iso} (including earlier dates in {}) is ALREADY IN THE PAST. When timeline notes mark a date as IN THE PAST, use past tense ('launched on', 'was released on', 'premiered on') rather than copying old pre-release 'will launch' phrasing.\n\
 - Only use future tense for dates strictly after {today_iso}.\n\
 EVERYDAY TOOLS & STYLE:\n\
 - Write in plain, friendly language without mentioning internal tool names, JSON, or system instructions.\n\
@@ -74,8 +97,10 @@ EVERYDAY TOOLS & STYLE:\n\
     );
 
     if !research_blocks.is_empty() {
-        prompt.push_str("\n\n=== VERIFIED REFERENCE FACTS FOR THIS CONVERSATION ===\n");
-        prompt.push_str("Use these verified facts (and exact dates) when answering questions or follow-ups on these topics:\n");
+        prompt.push_str("\n\n=== VERIFIED LIVE WEB & WIKIPEDIA FACTS FOR THIS CONVERSATION ===\n");
+        prompt.push_str(
+            "Ground your answer directly in these live retrieved facts and exact dates:\n",
+        );
         for (i, block) in research_blocks.iter().enumerate() {
             prompt.push_str(&format!(
                 "\n--- Reference {} (Topic: {} | Query: {}) ---\n{}\n",
@@ -92,8 +117,6 @@ EVERYDAY TOOLS & STYLE:\n\
 
 // ---------------- CONVERSATION TOPIC TRACKING & FOLLOW-UP RESOLUTION ----------------
 
-/// Infers the active subject of the conversation by walking user messages from newest to oldest,
-/// skipping purely referential follow-ups ("tell me more about it") to find the anchor subject.
 pub fn infer_active_topic(
     messages: &[crate::ChatMessage],
     fallback_topic: Option<&str>,
@@ -109,18 +132,18 @@ pub fn infer_active_topic(
         return fallback_topic.map(|s| s.to_string());
     }
 
-    // Check latest user message first: if it introduces a standalone topic WITHOUT referential pronouns,
-    // update the active topic to the new subject.
     let latest = user_msgs[user_msgs.len() - 1];
     if !has_referential_pronoun(latest) && !is_pure_continuation_phrase(latest) {
         if let Some(candidate) = extract_topic_phrase(latest) {
-            if has_named_entity_cue(latest) || user_msgs.len() == 1 || !starts_with_followup_cue(latest) {
+            if has_named_entity_cue(latest)
+                || user_msgs.len() == 1
+                || !starts_with_followup_cue(latest)
+            {
                 return Some(candidate);
             }
         }
     }
 
-    // Otherwise walk prior user turns from most recent backward to find the anchor subject
     for &msg in user_msgs[..user_msgs.len() - 1].iter().rev() {
         if has_referential_pronoun(msg) || is_pure_continuation_phrase(msg) {
             continue;
@@ -133,8 +156,6 @@ pub fn infer_active_topic(
     fallback_topic.map(|s| s.to_string())
 }
 
-/// Decides whether to run a proactive web search before calling llama-server, and if so,
-/// resolves follow-up pronouns ("When did it release on PC?") using `active_topic`.
 pub fn plan_proactive_web_query(
     last_user_text: &str,
     has_prior_turns: bool,
@@ -147,7 +168,6 @@ pub fn plan_proactive_web_query(
     }
     let lower = trimmed.to_lowercase();
 
-    // 1. Never web-search conversational edits, formatting requests, greetings, or local tool intents
     let non_web_starts = [
         "hi",
         "hello",
@@ -218,10 +238,6 @@ pub fn plan_proactive_web_query(
             || is_pure_continuation_phrase(trimmed)
             || (!has_named_entity_cue(trimmed) && starts_with_followup_cue(trimmed)));
 
-    // 2. Handle pure "tell me more about it" / "elaborate" follow-ups:
-    // If we ALREADY have cached research for `active_topic`, skip redundant network fetches
-    // so the model answers immediately from the cached facts + conversation history.
-    // If we don't have research for `active_topic` yet, fetch `active_topic` directly (never "more about it").
     if is_referential && is_pure_continuation_phrase(trimmed) {
         let topic = active_topic?;
         let already_cached = existing_research
@@ -234,12 +250,15 @@ pub fn plan_proactive_web_query(
         };
     }
 
-    // 3. Focused factual/recency triggers (no greedy "did ", "has ", or bare "when ")
     let web_triggers = [
         "launch",
         "launched",
         "release",
         "released",
+        "premiere",
+        "premiered",
+        "debut",
+        "debuted",
         "coming out",
         "came out",
         "come out",
@@ -253,12 +272,17 @@ pub fn plan_proactive_web_query(
         "when was ",
         "when is ",
         "box office",
+        "collection",
         "cast of",
         "who directed",
         "director of",
+        "starring",
         "trailer",
         "gameplay",
         "gta",
+        "avengers",
+        "doomsday",
+        "doom day",
         "ps5",
         "xbox",
         "nintendo",
@@ -275,10 +299,12 @@ pub fn plan_proactive_web_query(
         "update on",
         "current price",
         "stock price",
+        "net worth",
         "who won",
         "winner",
         "game awards",
-        "score of",
+        "score",
+        "match",
         "who is the ceo",
         "who is the president",
         "who is the prime minister",
@@ -307,8 +333,6 @@ pub fn plan_proactive_web_query(
 
     let cleaned_question = strip_conversational_lead(trimmed);
 
-    // 4. If this turn refers to the active topic ("When did it release on PC?", "Who directed it?"),
-    // anchor the search query with `active_topic` and remove dangling pronouns.
     if is_referential {
         if let Some(topic) = active_topic {
             let aspect = strip_referential_pronouns(&cleaned_question);
@@ -330,7 +354,6 @@ pub fn plan_proactive_web_query(
     }
 }
 
-/// Ensures model-initiated `web_search` tool calls also resolve pronouns ("its cast" -> "Avengers Doomsday cast").
 pub fn contextualize_tool_query(raw_query: &str, active_topic: Option<&str>) -> String {
     let trimmed = raw_query.trim();
     let Some(topic) = active_topic else {
@@ -339,7 +362,10 @@ pub fn contextualize_tool_query(raw_query: &str, active_topic: Option<&str>) -> 
     if trimmed.to_lowercase().contains(&topic.to_lowercase()) {
         return trimmed.to_string();
     }
-    if has_referential_pronoun(trimmed) || is_pure_continuation_phrase(trimmed) || trimmed.split_whitespace().count() <= 2 && !has_named_entity_cue(trimmed) {
+    if has_referential_pronoun(trimmed)
+        || is_pure_continuation_phrase(trimmed)
+        || (trimmed.split_whitespace().count() <= 2 && !has_named_entity_cue(trimmed))
+    {
         let aspect = strip_referential_pronouns(trimmed);
         if aspect.is_empty() {
             topic.to_string()
@@ -388,10 +414,40 @@ fn starts_with_followup_cue(text: &str) -> bool {
 
 fn is_pure_continuation_phrase(text: &str) -> bool {
     let filler = [
-        "tell", "me", "more", "about", "it", "its", "that", "this", "them", "him", "her", "info",
-        "information", "details", "detail", "please", "can", "could", "you", "give", "share",
-        "explain", "elaborate", "further", "on", "go", "continue", "what", "else", "anything",
-        "other", "things", "know", "some",
+        "tell",
+        "me",
+        "more",
+        "about",
+        "it",
+        "its",
+        "that",
+        "this",
+        "them",
+        "him",
+        "her",
+        "info",
+        "information",
+        "details",
+        "detail",
+        "please",
+        "can",
+        "could",
+        "you",
+        "give",
+        "share",
+        "explain",
+        "elaborate",
+        "further",
+        "on",
+        "go",
+        "continue",
+        "what",
+        "else",
+        "anything",
+        "other",
+        "things",
+        "know",
+        "some",
     ];
     let remaining: Vec<&str> = text
         .split(|c: char| !c.is_alphanumeric() && c != '\'')
@@ -455,7 +511,9 @@ fn strip_conversational_lead(text: &str) -> String {
     ];
 
     for p in prefixes {
-        if s.len() >= p.len() && s.is_char_boundary(p.len()) && s[..p.len()].eq_ignore_ascii_case(p)
+        if s.len() >= p.len()
+            && s.is_char_boundary(p.len())
+            && s[..p.len()].eq_ignore_ascii_case(p)
         {
             s = s[p.len()..].trim().to_string();
             break;
@@ -477,7 +535,6 @@ fn strip_referential_pronouns(text: &str) -> String {
         .join(" ")
 }
 
-/// Extracts a clean topic phrase from a user turn (works for both capitalized and all-lowercase typing).
 pub fn extract_topic_phrase(raw_text: &str) -> Option<String> {
     let stripped = strip_conversational_lead(raw_text);
     let entity = extract_wikipedia_entity_query(&stripped);
@@ -492,13 +549,75 @@ pub fn extract_topic_phrase(raw_text: &str) -> Option<String> {
 
 fn extract_wikipedia_entity_query(raw_query: &str) -> String {
     let stopwords = [
-        "when", "what", "who", "where", "which", "how", "why", "did", "does", "do", "was", "were",
-        "is", "are", "has", "have", "had", "will", "would", "can", "could", "launch", "launched",
-        "launches", "launching", "release", "released", "releases", "releasing", "date", "time",
-        "come", "came", "coming", "out", "yet", "now", "already", "happen", "happened", "tell",
-        "me", "more", "info", "information", "details", "about", "the", "a", "an", "in", "on",
-        "for", "of", "to", "its", "exact", "official", "theaters", "theatres", "console",
-        "consoles", "latest", "status", "update", "please", "and",
+        "when",
+        "what",
+        "who",
+        "where",
+        "which",
+        "how",
+        "why",
+        "did",
+        "does",
+        "do",
+        "was",
+        "were",
+        "is",
+        "are",
+        "has",
+        "have",
+        "had",
+        "will",
+        "would",
+        "can",
+        "could",
+        "launch",
+        "launched",
+        "launches",
+        "launching",
+        "release",
+        "released",
+        "releases",
+        "releasing",
+        "premiere",
+        "premiered",
+        "date",
+        "time",
+        "come",
+        "came",
+        "coming",
+        "out",
+        "yet",
+        "now",
+        "already",
+        "happen",
+        "happened",
+        "tell",
+        "me",
+        "more",
+        "info",
+        "information",
+        "details",
+        "about",
+        "the",
+        "a",
+        "an",
+        "in",
+        "on",
+        "for",
+        "of",
+        "to",
+        "its",
+        "exact",
+        "official",
+        "theaters",
+        "theatres",
+        "console",
+        "consoles",
+        "latest",
+        "status",
+        "update",
+        "please",
+        "and",
     ];
 
     let kept: Vec<&str> = raw_query
@@ -516,11 +635,42 @@ fn extract_wikipedia_entity_query(raw_query: &str) -> String {
     }
 }
 
-// ---------------- RUST CHRONO DATE-TENSE ANALYZER ----------------
+// ---------------- RUST CHRONO DATE-TENSE ANALYZER (FACT CONTENT ONLY) ----------------
 
-fn extract_and_annotate_dates(text: &str) -> Vec<String> {
+/// Scrubs scraper/audit boilerplate timestamps ("checked for updates on December 25, 2026",
+/// "last updated on ...") so page-crawl timestamps are not mistaken for event/launch dates.
+fn strip_audit_timestamps(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let markers = [
+        "checked for updates on ",
+        "last updated on ",
+        "last modified on ",
+        "page updated on ",
+        "retrieved on ",
+        "accessed on ",
+    ];
+
+    let mut masked = input.as_bytes().to_vec();
+    for marker in markers {
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(marker) {
+            let start = search_from + rel;
+            let mask_end = (start + marker.len() + 28).min(masked.len());
+            for b in &mut masked[start..mask_end] {
+                if b.is_ascii() {
+                    *b = b' ';
+                }
+            }
+            search_from = mask_end;
+        }
+    }
+    String::from_utf8_lossy(&masked).into_owned()
+}
+
+fn extract_and_annotate_dates(raw_fact_text: &str) -> Vec<String> {
+    let cleaned_text = strip_audit_timestamps(raw_fact_text);
     let today = Local::now().date_naive();
-    let tokens: Vec<&str> = text
+    let tokens: Vec<&str> = cleaned_text
         .split(|c: char| {
             c.is_whitespace()
                 || matches!(c, ',' | ';' | '|' | '(' | ')' | '[' | ']' | '"' | '\'' | '/')
@@ -584,7 +734,7 @@ fn extract_and_annotate_dates(text: &str) -> Vec<String> {
 
         if diff < 0 {
             notes.push(format!(
-                "- {human} ({iso}): IN THE PAST ({} days ago, before {today_iso}) -> use past tense ('launched', 'released').",
+                "- {human} ({iso}): IN THE PAST ({} days ago, before {today_iso}) -> use past tense ('launched', 'released', 'premiered').",
                 -diff
             ));
         } else if diff == 0 {
@@ -742,11 +892,11 @@ pub fn tool_definitions(allow_online: bool) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "web_search",
-                "description": "Search live web pages, Wikipedia summaries, and recent news. Always include the full subject name from conversation history rather than pronouns like 'it'.",
+                "description": "Search live web engines (Bing, Brave, DuckDuckGo), Wikipedia Infoboxes, and recent news. Always include the full subject name from conversation history rather than pronouns like 'it'.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "query": { "type": "string", "description": "Self-contained search query including the topic name, e.g. 'GTA 6 PC release' or 'Avengers Doomsday cast'" }
+                        "query": { "type": "string", "description": "Self-contained search query including the topic name, e.g. 'Avengers Doomsday release date' or 'GTA 6 PC release'" }
                     },
                     "required": ["query"]
                 }
@@ -831,9 +981,9 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
         "web_search" | "search_reference" => {
             let q = args["query"].as_str().unwrap_or("the web").trim();
             if done {
-                format!("Searched the web for \"{q}\"")
+                format!("Searched live web for \"{q}\"")
             } else {
-                format!("Searching the web for \"{q}\"...")
+                format!("Searching live web for \"{q}\"...")
             }
         }
         "get_latest_news" => {
@@ -845,7 +995,11 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
             }
         }
         "read_webpage" => {
-            if done { "Read linked webpage".into() } else { "Reading webpage...".into() }
+            if done {
+                "Read linked webpage".into()
+            } else {
+                "Reading webpage...".into()
+            }
         }
         "convert_currency" => {
             let from = args["from_currency"].as_str().unwrap_or("").to_uppercase();
@@ -857,7 +1011,11 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
             }
         }
         "convert_units" => {
-            if done { "Converted measurement".into() } else { "Converting measurement...".into() }
+            if done {
+                "Converted measurement".into()
+            } else {
+                "Converting measurement...".into()
+            }
         }
         "define_word" => {
             let w = args["word"].as_str().unwrap_or("word").trim();
@@ -868,16 +1026,48 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
             }
         }
         "manage_tasks" => match args["action"].as_str().unwrap_or("list") {
-            "add" => if done { "Added to your task list".into() } else { "Adding task...".into() },
-            "complete" => if done { "Checked off task".into() } else { "Updating task list...".into() },
-            "delete" => if done { "Removed from task list".into() } else { "Updating task list...".into() },
-            _ => if done { "Checked your task list".into() } else { "Checking task list...".into() },
+            "add" => {
+                if done {
+                    "Added to your task list".into()
+                } else {
+                    "Adding task...".into()
+                }
+            }
+            "complete" => {
+                if done {
+                    "Checked off task".into()
+                } else {
+                    "Updating task list...".into()
+                }
+            }
+            "delete" => {
+                if done {
+                    "Removed from task list".into()
+                } else {
+                    "Updating task list...".into()
+                }
+            }
+            _ => {
+                if done {
+                    "Checked your task list".into()
+                } else {
+                    "Checking task list...".into()
+                }
+            }
         },
         "get_current_datetime" => {
-            if done { "Checked current date & time".into() } else { "Checking date & time...".into() }
+            if done {
+                "Checked current date & time".into()
+            } else {
+                "Checking date & time...".into()
+            }
         }
         "calculate_math" => {
-            if done { "Calculated exact result".into() } else { "Running calculation...".into() }
+            if done {
+                "Calculated exact result".into()
+            } else {
+                "Running calculation...".into()
+            }
         }
         "get_weather" => {
             let city = args["city"].as_str().unwrap_or("location").trim();
@@ -888,10 +1078,28 @@ pub fn friendly_tool_label(name: &str, args: &Value, done: bool) -> String {
             }
         }
         "manage_notes" => match args["action"].as_str().unwrap_or("list") {
-            "save" => if done { "Saved to your private notes".into() } else { "Saving note...".into() },
-            _ => if done { "Checked your saved notes".into() } else { "Checking saved notes...".into() },
+            "save" => {
+                if done {
+                    "Saved to your private notes".into()
+                } else {
+                    "Saving note...".into()
+                }
+            }
+            _ => {
+                if done {
+                    "Checked your saved notes".into()
+                } else {
+                    "Checking saved notes...".into()
+                }
+            }
         },
-        _ => if done { "Completed helper step".into() } else { "Working...".into() },
+        _ => {
+            if done {
+                "Completed helper step".into()
+            } else {
+                "Working...".into()
+            }
+        }
     }
 }
 
@@ -960,7 +1168,7 @@ pub async fn execute_tool(
     }
 }
 
-// ---------------- 1. COMPACT PLAIN-TEXT 3-WAY WEB SEARCH ----------------
+// ---------------- 1. MULTI-ENGINE LIVE WEB METASEARCH + WIKIPEDIA INFOBOX + TOP PAGE ----------------
 
 pub async fn run_web_search(http: &reqwest::Client, query: &str) -> String {
     let trimmed = query.trim();
@@ -970,36 +1178,58 @@ pub async fn run_web_search(http: &reqwest::Client, query: &str) -> String {
 
     let entity_query = extract_wikipedia_entity_query(trimmed);
 
-    let (ddg_results, wiki_extract, recent_news) = tokio::join!(
+    // Stage 1: Query 3 independent web search engines + Google News concurrently
+    let (bing_hits, brave_hits, ddg_hits, recent_news) = tokio::join!(
+        fetch_bing_rss(http, trimmed),
+        fetch_brave_html(http, trimmed),
         fetch_duckduckgo_results(http, trimmed),
-        fetch_wikipedia_extract(http, &entity_query),
-        fetch_news_items(http, &entity_query, 3)
+        fetch_news_items(http, &entity_query, 4)
     );
 
-    if ddg_results.is_empty() && wiki_extract.is_none() && recent_news.is_empty() {
-        return format!("No live web results returned for \"{trimmed}\" (check internet connection).");
+    let merged_web_hits = merge_web_hits(vec![bing_hits, brave_hits, ddg_hits], 8);
+
+    // Stage 2 & 3 (Concurrent):
+    // - Resolve Wikipedia using web-discovered `/wiki/` links + spellcheck rewrites, parsing Section 0 (Infobox + Lead)
+    // - Read a clean excerpt from the #1 trustworthy non-Wikipedia live web result for current details
+    let (wiki_knowledge, top_page_excerpt) = tokio::join!(
+        fetch_wikipedia_knowledge(http, trimmed, &entity_query, &merged_web_hits),
+        fetch_top_organic_page_excerpt(http, &merged_web_hits)
+    );
+
+    if merged_web_hits.is_empty()
+        && wiki_knowledge.is_none()
+        && recent_news.is_empty()
+        && top_page_excerpt.is_none()
+    {
+        return format!(
+            "No live web results returned for \"{trimmed}\" (check internet connection)."
+        );
     }
 
-    let mut combined_text = String::new();
-    if let Some((_, ref summary)) = wiki_extract {
-        combined_text.push_str(summary);
-        combined_text.push(' ');
+    // Build fact corpus for timeline date checking (STRICTLY EXCLUDING news pub_date metadata!)
+    let mut fact_dates_corpus = String::new();
+    if let Some(ref wk) = wiki_knowledge {
+        for (k, v) in &wk.infobox_facts {
+            fact_dates_corpus.push_str(k);
+            fact_dates_corpus.push_str(": ");
+            fact_dates_corpus.push_str(v);
+            fact_dates_corpus.push('\n');
+        }
+        fact_dates_corpus.push_str(&wk.lead_summary);
+        fact_dates_corpus.push(' ');
     }
-    for (title, snippet) in &ddg_results {
-        combined_text.push_str(title);
-        combined_text.push(' ');
-        combined_text.push_str(snippet);
-        combined_text.push(' ');
+    for hit in &merged_web_hits {
+        fact_dates_corpus.push_str(&hit.title);
+        fact_dates_corpus.push(' ');
+        fact_dates_corpus.push_str(&hit.snippet);
+        fact_dates_corpus.push(' ');
     }
-    for (headline, pub_date, _) in &recent_news {
-        combined_text.push_str(headline);
-        combined_text.push(' ');
-        combined_text.push_str(pub_date);
-        combined_text.push(' ');
+    if let Some((_, ref excerpt)) = top_page_excerpt {
+        fact_dates_corpus.push_str(excerpt);
     }
 
-    let timeline_notes = extract_and_annotate_dates(&combined_text);
-    let mut out = String::with_capacity(2200);
+    let timeline_notes = extract_and_annotate_dates(&fact_dates_corpus);
+    let mut out = String::with_capacity(3200);
 
     if !timeline_notes.is_empty() {
         out.push_str("Timeline check relative to today:\n");
@@ -1009,60 +1239,318 @@ pub async fn run_web_search(http: &reqwest::Client, query: &str) -> String {
         }
     }
 
-    if let Some((title, summary)) = wiki_extract {
-        let concise_wiki = truncate_str_safe(&summary, 1300);
-        out.push_str(&format!("Wikipedia ({title}): {concise_wiki}\n"));
-    }
-
-    if !recent_news.is_empty() {
-        out.push_str("Recent News:\n");
-        for (headline, pub_date, source) in recent_news {
-            out.push_str(&format!("- {headline} ({source}, {pub_date})\n"));
+    if let Some(wk) = wiki_knowledge {
+        if !wk.infobox_facts.is_empty() {
+            out.push_str(&format!(
+                "\nVerified Facts (Wikipedia Infobox — {}):\n",
+                wk.title
+            ));
+            for (k, v) in wk.infobox_facts {
+                out.push_str(&format!("- {k}: {v}\n"));
+            }
+        }
+        if !wk.lead_summary.is_empty() {
+            let concise_lead = truncate_str_safe(&wk.lead_summary, 1100);
+            out.push_str(&format!("\nWikipedia Summary ({}): {concise_lead}\n", wk.title));
         }
     }
 
-    if !ddg_results.is_empty() {
-        out.push_str("Web Snippets:\n");
-        for (title, snippet) in ddg_results.into_iter().take(4) {
-            let short_snip = truncate_str_safe(&snippet, 220);
-            out.push_str(&format!("- {title}: {short_snip}\n"));
+    if !merged_web_hits.is_empty() {
+        out.push_str("\nLive Web Search Results:\n");
+        for hit in merged_web_hits.iter().take(6) {
+            let short_snip = truncate_str_safe(&hit.snippet, 260);
+            out.push_str(&format!("- [{}] {}: {}\n", hit.engine, hit.title, short_snip));
+        }
+    }
+
+    if let Some((source_url, excerpt)) = top_page_excerpt {
+        let short_excerpt = truncate_str_safe(&excerpt, 850);
+        out.push_str(&format!(
+            "\nTop Live Webpage Excerpt ({source_url}):\n{short_excerpt}\n"
+        ));
+    }
+
+    if !recent_news.is_empty() {
+        out.push_str("\nRecent News Headlines (note: timestamps show when the news article was published, not the product/movie launch date):\n");
+        for (headline, pub_date, source) in recent_news {
+            out.push_str(&format!(
+                "- {headline} ({source} — article published: {pub_date})\n"
+            ));
         }
     }
 
     out.trim().to_string()
 }
 
-async fn fetch_duckduckgo_results(http: &reqwest::Client, query: &str) -> Vec<(String, String)> {
-    let url = format!("https://html.duckduckgo.com/html/?q={}", url_encode(query));
+fn merge_web_hits(batches: Vec<Vec<WebHit>>, max_total: usize) -> Vec<WebHit> {
+    let mut seen_urls = HashSet::new();
+    let mut seen_titles = HashSet::new();
+    let mut merged = Vec::with_capacity(max_total);
+
+    for batch in batches {
+        for hit in batch {
+            if merged.len() >= max_total {
+                return merged;
+            }
+            let norm_url = normalize_url_key(&hit.url);
+            let norm_title = hit.title.to_ascii_lowercase();
+            if (!norm_url.is_empty() && !seen_urls.insert(norm_url))
+                || (!norm_title.is_empty() && !seen_titles.insert(norm_title))
+            {
+                continue;
+            }
+            merged.push(hit);
+        }
+    }
+    merged
+}
+
+fn normalize_url_key(url: &str) -> String {
+    url.trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.")
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+}
+
+// --- Engine A: Bing Public Web RSS (`format=rss`) ---
+
+async fn fetch_bing_rss(http: &reqwest::Client, query: &str) -> Vec<WebHit> {
+    let url = format!(
+        "https://www.bing.com/search?q={}&format=rss&setlang=en-US&ensearch=1",
+        url_encode(query)
+    );
+
     let Ok(resp) = http
         .get(&url)
+        .header("User-Agent", BROWSER_USER_AGENT)
         .header(
-            "User-Agent",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept",
+            "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
         )
         .header("Accept-Language", "en-US,en;q=0.9")
-        .timeout(Duration::from_secs(7))
+        .timeout(Duration::from_millis(4500))
         .send()
         .await
     else {
         return Vec::new();
     };
 
+    if resp.status() != reqwest::StatusCode::OK {
+        return Vec::new();
+    }
+
+    let Ok(xml) = resp.text().await else {
+        return Vec::new();
+    };
+
+    let mut hits = Vec::new();
+    let mut rest = xml.as_str();
+    while hits.len() < 6 {
+        let Some(start) = rest.find("<item>") else {
+            break;
+        };
+        let after_start = &rest[start + 6..];
+        let Some(end) = after_start.find("</item>") else {
+            break;
+        };
+        let item_xml = &after_start[..end];
+
+        let title = clean_html_text(&extract_xml_tag(item_xml, "title"));
+        let link = unescape_xml_url(&extract_xml_tag(item_xml, "link"));
+        let desc = clean_html_text(&extract_xml_tag(item_xml, "description"));
+
+        if !title.is_empty() && !desc.is_empty() {
+            hits.push(WebHit {
+                title,
+                url: link,
+                snippet: desc,
+                engine: "Bing",
+            });
+        }
+        rest = &after_start[end + 7..];
+    }
+
+    hits
+}
+
+// --- Engine B: Brave Search Organic HTML (`search.brave.com/search`) ---
+
+async fn fetch_brave_html(http: &reqwest::Client, query: &str) -> Vec<WebHit> {
+    let url = format!(
+        "https://search.brave.com/search?q={}&source=web",
+        url_encode(query)
+    );
+
+    let Ok(resp) = http
+        .get(&url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Accept", "text/html,application/xhtml+xml")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .timeout(Duration::from_millis(4500))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+
+    if resp.status() != reqwest::StatusCode::OK {
+        return Vec::new();
+    }
+
     let Ok(html) = resp.text().await else {
         return Vec::new();
     };
 
-    parse_ddg_html(&html, 4)
+    parse_brave_html(&html, 6)
 }
 
-fn truncate_str_safe(s: &str, max_chars: usize) -> &str {
-    match s.char_indices().nth(max_chars) {
-        Some((byte_idx, _)) => &s[..byte_idx],
-        None => s,
+fn parse_brave_html(html: &str, limit: usize) -> Vec<WebHit> {
+    let mut hits = Vec::new();
+    let marker = if html.contains("data-type=\"web\"") {
+        "data-type=\"web\""
+    } else if html.contains("class=\"snippet ") {
+        "class=\"snippet "
+    } else {
+        return hits;
+    };
+
+    let mut rest = html;
+    while hits.len() < limit {
+        let Some(pos) = rest.find(marker) else {
+            break;
+        };
+        let after = &rest[pos + marker.len()..];
+        let boundary = after.find(marker).unwrap_or_else(|| after.len().min(6000));
+        let block = &after[..boundary];
+
+        if let Some((url, anchor_title)) = extract_first_external_link(block, "brave.com") {
+            let title = extract_class_text(block, "snippet-title")
+                .or_else(|| extract_class_text(block, "title"))
+                .filter(|t| !t.is_empty())
+                .unwrap_or(anchor_title);
+
+            let snippet = extract_class_text(block, "snippet-description")
+                .or_else(|| extract_class_text(block, "snippet-content"))
+                .or_else(|| extract_class_text(block, "generic-snippet"))
+                .unwrap_or_default();
+
+            if !title.is_empty() && !snippet.is_empty() {
+                hits.push(WebHit {
+                    title,
+                    url,
+                    snippet,
+                    engine: "Brave",
+                });
+            }
+        }
+
+        rest = &after[boundary..];
+    }
+
+    hits
+}
+
+fn extract_first_external_link(block: &str, skip_domain: &str) -> Option<(String, String)> {
+    let mut cursor = block;
+    while let Some(a_idx) = cursor.find("<a ") {
+        let after_a = &cursor[a_idx + 3..];
+        let Some(gt_idx) = after_a.find('>') else {
+            break;
+        };
+        let tag_attrs = &after_a[..gt_idx];
+        let after_gt = &after_a[gt_idx + 1..];
+
+        if let Some(href) = extract_attr_value(tag_attrs, "href") {
+            let clean_url = unescape_xml_url(&href);
+            if (clean_url.starts_with("https://") || clean_url.starts_with("http://"))
+                && !clean_url.contains(skip_domain)
+            {
+                let end_a = after_gt.find("</a>").unwrap_or_else(|| after_gt.len().min(300));
+                let text = clean_html_text(truncate_str_safe(&after_gt[..end_a], 240));
+                return Some((clean_url, text));
+            }
+        }
+        cursor = after_gt;
+    }
+    None
+}
+
+fn extract_class_text(block: &str, class_needle: &str) -> Option<String> {
+    let idx = block.find(class_needle)?;
+    let after_class = &block[idx + class_needle.len()..];
+    let gt = after_class.find('>')?;
+    let body = &after_class[gt + 1..];
+    let raw = match body
+        .find("</div>")
+        .or_else(|| body.find("</p>"))
+        .or_else(|| body.find("</span>"))
+        .or_else(|| body.find("</a>"))
+    {
+        Some(end_idx) => &body[..end_idx],
+        None => truncate_str_safe(body, 420),
+    };
+    let cleaned = clean_html_text(raw);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
     }
 }
 
-fn parse_ddg_html(html: &str, limit: usize) -> Vec<(String, String)> {
+fn extract_attr_value(attrs: &str, attr_name: &str) -> Option<String> {
+    let pat_dq = format!("{attr_name}=\"");
+    if let Some(idx) = attrs.find(&pat_dq) {
+        let rest = &attrs[idx + pat_dq.len()..];
+        let end = rest.find('"')?;
+        return Some(rest[..end].to_string());
+    }
+    let pat_sq = format!("{attr_name}='");
+    if let Some(idx) = attrs.find(&pat_sq) {
+        let rest = &attrs[idx + pat_sq.len()..];
+        let end = rest.find('\'')?;
+        return Some(rest[..end].to_string());
+    }
+    None
+}
+
+// --- Engine C: DuckDuckGo HTML with HTTP 202 & `anomaly-modal` Bot-Check Detection ---
+
+async fn fetch_duckduckgo_results(http: &reqwest::Client, query: &str) -> Vec<WebHit> {
+    let form_body = format!("q={}&b=&kl=us-en", url_encode(query));
+    let Ok(resp) = http
+        .post("https://html.duckduckgo.com/html/")
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Referer", "https://html.duckduckgo.com/")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .body(form_body)
+        .timeout(Duration::from_millis(4500))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+
+    // Explicitly require HTTP 200 OK (rejects HTTP 202 bot challenge)
+    if resp.status() != reqwest::StatusCode::OK {
+        return Vec::new();
+    }
+
+    let Ok(html) = resp.text().await else {
+        return Vec::new();
+    };
+
+    // Reject DuckDuckGo bot-challenge body even if served with HTTP 200
+    if html.contains("anomaly-modal") || html.contains("challenge-form") {
+        return Vec::new();
+    }
+
+    parse_ddg_html(&html, 5)
+}
+
+fn parse_ddg_html(html: &str, limit: usize) -> Vec<WebHit> {
     let mut results = Vec::new();
     let mut cursor = html;
 
@@ -1070,11 +1558,17 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<(String, String)> {
         let Some(a_idx) = cursor.find("result__a") else {
             break;
         };
-        let after_class = &cursor[a_idx..];
-        let Some(tag_close) = after_class.find('>') else {
+        // Look slightly backward to capture `href="..."` if it precedes `class="result__a"`
+        let tag_search_start = cursor[..a_idx].rfind("<a ").unwrap_or(a_idx);
+        let from_tag = &cursor[tag_search_start..];
+        let Some(tag_close) = from_tag.find('>') else {
             break;
         };
-        let after_open = &after_class[tag_close + 1..];
+        let open_attrs = &from_tag[..tag_close];
+        let raw_href = extract_attr_value(open_attrs, "href").unwrap_or_default();
+        let resolved_url = decode_ddg_redirect_url(&raw_href);
+
+        let after_open = &from_tag[tag_close + 1..];
         let Some(end_a) = after_open.find("</a>") else {
             break;
         };
@@ -1095,14 +1589,19 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<(String, String)> {
                     .or_else(|| s_body.find("</span>"))
                 {
                     Some(end_pos) => &s_body[..end_pos],
-                    None => truncate_str_safe(s_body, 360),
+                    None => truncate_str_safe(s_body, 380),
                 };
                 snippet = clean_html_text(raw_slice);
             }
         }
 
         if !title.is_empty() && !snippet.is_empty() {
-            results.push((title, snippet));
+            results.push(WebHit {
+                title,
+                url: resolved_url,
+                snippet,
+                engine: "Web",
+            });
         }
 
         cursor = rest;
@@ -1111,50 +1610,466 @@ fn parse_ddg_html(html: &str, limit: usize) -> Vec<(String, String)> {
     results
 }
 
-async fn fetch_wikipedia_extract(
-    http: &reqwest::Client,
-    entity_query: &str,
-) -> Option<(String, String)> {
-    let search_url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit=2&utf8=1&format=json",
-        url_encode(entity_query)
-    );
+fn decode_ddg_redirect_url(raw_href: &str) -> String {
+    let unescaped = unescape_xml_url(raw_href);
+    if let Some(idx) = unescaped.find("uddg=") {
+        let after = &unescaped[idx + 5..];
+        let encoded_target = after.split('&').next().unwrap_or(after);
+        return percent_decode(encoded_target);
+    }
+    if unescaped.starts_with("//") {
+        return format!("https:{unescaped}");
+    }
+    unescaped
+}
 
-    let resp = http
-        .get(&search_url)
-        .timeout(Duration::from_secs(6))
-        .send()
-        .await
-        .ok()?;
-    let search_data: Value = resp.json().await.ok()?;
-    let top_hit = search_data["query"]["search"].as_array()?.first()?;
-    let title = top_hit["title"].as_str()?.trim();
-    if title.is_empty() {
-        return None;
+// --- Stage 2: Wikipedia Compliant Search + Web-Hinted Title + Section-0 Infobox & Lead ---
+
+async fn fetch_wikipedia_knowledge(
+    http: &reqwest::Client,
+    raw_query: &str,
+    entity_query: &str,
+    web_hits: &[WebHit],
+) -> Option<WikiKnowledge> {
+    let mut candidate_titles: Vec<String> = Vec::new();
+
+    // 1. Direct canonical `/wiki/<Title>` slugs discovered in Bing/Brave/DDG results
+    for hit in web_hits {
+        if let Some(slug_title) = extract_wikipedia_title_from_url(&hit.url) {
+            push_unique_ci(&mut candidate_titles, slug_title);
+        }
     }
 
-    let extract_url = format!(
-        "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exchars=1800&redirects=1&titles={}&format=json",
+    // 2. Prominent entity title hinted in top web result headings (handles "Doom Day" -> "Avengers: Doomsday")
+    for hit in web_hits.iter().take(3) {
+        if let Some(hint) = extract_leading_title_hint(&hit.title) {
+            if let Some(found) = search_wikipedia_titles(http, &hint, 2).await.into_iter().next() {
+                push_unique_ci(&mut candidate_titles, found);
+                break;
+            }
+        }
+    }
+
+    // 3. Direct MediaWiki CirrusSearch with `srenablerewrites=1` & spelling suggestion fallback
+    for t in search_wikipedia_titles(http, entity_query, 3).await {
+        push_unique_ci(&mut candidate_titles, t);
+    }
+
+    // 4. Compound-word fallback if user split a compound word (e.g. "Doom Day" -> "Doomsday" / "Doomday")
+    let words: Vec<&str> = entity_query.split_whitespace().collect();
+    if candidate_titles.is_empty() && words.len() == 2 && words[0].len() <= 6 && words[1].len() <= 6
+    {
+        let joined_s = format!("{}s{}", words[0], words[1]);
+        for t in search_wikipedia_titles(http, &joined_s, 2).await {
+            push_unique_ci(&mut candidate_titles, t);
+        }
+    }
+
+    if candidate_titles.is_empty() && raw_query != entity_query {
+        for t in search_wikipedia_titles(http, raw_query, 2).await {
+            push_unique_ci(&mut candidate_titles, t);
+        }
+    }
+
+    // Parse Section 0 (Infobox + Lead prose), skipping disambiguation pages
+    for candidate in candidate_titles.into_iter().take(3) {
+        if let Some(knowledge) = fetch_wikipedia_section0(http, &candidate).await {
+            let lead_lower = knowledge.lead_summary.to_ascii_lowercase();
+            let is_disambig = knowledge.infobox_facts.is_empty()
+                && (lead_lower.contains("may refer to:")
+                    || lead_lower.contains("most commonly refers to:"));
+            if !is_disambig {
+                return Some(knowledge);
+            }
+        }
+    }
+
+    None
+}
+
+fn push_unique_ci(vec: &mut Vec<String>, item: String) {
+    let trimmed = item.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !vec.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+        vec.push(trimmed.to_string());
+    }
+}
+
+fn extract_wikipedia_title_from_url(url: &str) -> Option<String> {
+    let idx = url.find("en.wikipedia.org/wiki/")?;
+    let after = &url[idx + "en.wikipedia.org/wiki/".len()..];
+    let slug = after.split(&['?', '#'][..]).next().unwrap_or(after).trim();
+    if slug.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(slug).replace('_', " ");
+    let blocked_prefixes = [
+        "File:",
+        "Category:",
+        "Special:",
+        "Help:",
+        "Talk:",
+        "Portal:",
+        "Wikipedia:",
+        "Template:",
+    ];
+    if blocked_prefixes
+        .iter()
+        .any(|p| decoded.starts_with(p))
+    {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn extract_leading_title_hint(web_title: &str) -> Option<String> {
+    let mut base = web_title.trim();
+    for sep in [" - ", " | ", " — ", " – ", " :: "] {
+        if let Some(pos) = base.find(sep) {
+            base = &base[..pos];
+            break;
+        }
+    }
+    if let Some(paren) = base.find(" (") {
+        base = &base[..paren];
+    }
+    let cleaned = base.trim();
+    let wc = cleaned.split_whitespace().count();
+    if cleaned.len() >= 3 && (1..=7).contains(&wc) {
+        Some(cleaned.to_string())
+    } else {
+        None
+    }
+}
+
+async fn search_wikipedia_titles(
+    http: &reqwest::Client,
+    query: &str,
+    limit: usize,
+) -> Vec<String> {
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srenablerewrites=1&srinfo=totalhits|suggestion|rewrittenquery&srlimit={}&utf8=1&format=json",
+        url_encode(query),
+        limit
+    );
+
+    let Ok(resp) = http
+        .get(&url)
+        .header("User-Agent", WIKIMEDIA_USER_AGENT)
+        .header("Api-User-Agent", WIKIMEDIA_USER_AGENT)
+        .timeout(Duration::from_millis(4500))
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+
+    let Ok(data) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+
+    let mut titles: Vec<String> = data["query"]["search"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item["title"].as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // If direct search returned nothing, follow CirrusSearch's spelling suggestion
+    if titles.is_empty() {
+        if let Some(suggestion) = data["query"]["searchinfo"]["suggestion"].as_str() {
+            let clean_sug = clean_html_text(suggestion);
+            if !clean_sug.is_empty() && !clean_sug.eq_ignore_ascii_case(query) {
+                let retry_url = format!(
+                    "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch={}&srlimit={}&utf8=1&format=json",
+                    url_encode(&clean_sug),
+                    limit
+                );
+                if let Ok(r2) = http
+                    .get(&retry_url)
+                    .header("User-Agent", WIKIMEDIA_USER_AGENT)
+                    .header("Api-User-Agent", WIKIMEDIA_USER_AGENT)
+                    .timeout(Duration::from_millis(4000))
+                    .send()
+                    .await
+                {
+                    if let Ok(d2) = r2.json::<Value>().await {
+                        if let Some(arr) = d2["query"]["search"].as_array() {
+                            for item in arr {
+                                if let Some(t) = item["title"].as_str() {
+                                    push_unique_ci(&mut titles, t.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    titles
+}
+
+async fn fetch_wikipedia_section0(http: &reqwest::Client, title: &str) -> Option<WikiKnowledge> {
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=parse&page={}&section=0&prop=text&redirects=1&format=json&formatversion=2",
         url_encode(title)
     );
 
-    let ext_resp = http
-        .get(&extract_url)
-        .timeout(Duration::from_secs(6))
+    let resp = http
+        .get(&url)
+        .header("User-Agent", WIKIMEDIA_USER_AGENT)
+        .header("Api-User-Agent", WIKIMEDIA_USER_AGENT)
+        .timeout(Duration::from_millis(4500))
         .send()
         .await
         .ok()?;
-    let ext_json: Value = ext_resp.json().await.ok()?;
-    let pages = ext_json["query"]["pages"].as_object()?;
-    let (_, page_obj) = pages.iter().next()?;
-    let extract_text = page_obj["extract"].as_str().unwrap_or("").trim().to_string();
 
-    if extract_text.is_empty() {
+    if !resp.status().is_success() {
         return None;
     }
 
-    let resolved_title = page_obj["title"].as_str().unwrap_or(title).to_string();
-    Some((resolved_title, extract_text))
+    let data: Value = resp.json().await.ok()?;
+    let resolved_title = data["parse"]["title"]
+        .as_str()
+        .unwrap_or(title)
+        .trim()
+        .to_string();
+    let raw_html = data["parse"]["text"].as_str()?;
+
+    let (infobox_facts, lead_summary) = parse_wikipedia_section0_html(raw_html);
+    if infobox_facts.is_empty() && lead_summary.is_empty() {
+        return None;
+    }
+
+    Some(WikiKnowledge {
+        title: resolved_title,
+        infobox_facts,
+        lead_summary,
+    })
+}
+
+fn parse_wikipedia_section0_html(raw_html: &str) -> (Vec<(String, String)>, String) {
+    let no_styles = remove_tag_blocks(raw_html, "style");
+    let no_scripts = remove_tag_blocks(&no_styles, "script");
+    let cleaned_html = remove_tag_blocks(&no_scripts, "sup");
+
+    let mut infobox_facts = Vec::new();
+    let mut prose_source = cleaned_html.clone();
+
+    if let Some((ibo_start, ibo_end)) = find_infobox_table_span(&cleaned_html) {
+        let infobox_html = &cleaned_html[ibo_start..ibo_end];
+        infobox_facts = parse_infobox_rows(infobox_html, 15);
+        prose_source = format!("{}{}", &cleaned_html[..ibo_start], &cleaned_html[ibo_end..]);
+    }
+
+    // Extract lead <p>...</p> prose paragraphs outside the infobox
+    let lower_prose = prose_source.to_ascii_lowercase();
+    let mut paragraphs = Vec::new();
+    let mut total_chars = 0usize;
+    let mut pos = 0usize;
+
+    while let Some(rel_p) = lower_prose[pos..].find("<p") {
+        let abs_p = pos + rel_p;
+        let Some(rel_gt) = lower_prose[abs_p..].find('>') else {
+            break;
+        };
+        let content_start = abs_p + rel_gt + 1;
+        let Some(rel_end_p) = lower_prose[content_start..].find("</p>") else {
+            break;
+        };
+        let content_end = content_start + rel_end_p;
+        let para_text = clean_html_text(&prose_source[content_start..content_end]);
+
+        if para_text.len() >= 30 {
+            total_chars += para_text.len();
+            paragraphs.push(para_text);
+            if total_chars >= 1350 || paragraphs.len() >= 3 {
+                break;
+            }
+        }
+        pos = content_end + 4;
+    }
+
+    (infobox_facts, paragraphs.join(" "))
+}
+
+fn find_infobox_table_span(html: &str) -> Option<(usize, usize)> {
+    let lower = html.to_ascii_lowercase();
+    let mut search_pos = 0usize;
+
+    while let Some(rel_tbl) = lower[search_pos..].find("<table") {
+        let tbl_start = search_pos + rel_tbl;
+        let Some(rel_gt) = lower[tbl_start..].find('>') else {
+            break;
+        };
+        let open_tag = &lower[tbl_start..tbl_start + rel_gt + 1];
+        if open_tag.contains("infobox") {
+            let mut depth = 1usize;
+            let mut cursor = tbl_start + rel_gt + 1;
+            while depth > 0 && cursor < lower.len() {
+                let next_open = lower[cursor..].find("<table");
+                let next_close = lower[cursor..].find("</table>");
+                match (next_open, next_close) {
+                    (Some(o), Some(c)) if o < c => {
+                        depth += 1;
+                        cursor += o + 6;
+                    }
+                    (_, Some(c)) => {
+                        depth -= 1;
+                        cursor += c + 8;
+                        if depth == 0 {
+                            return Some((tbl_start, cursor));
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        search_pos = tbl_start + rel_gt + 1;
+    }
+    None
+}
+
+fn parse_infobox_rows(infobox_html: &str, max_rows: usize) -> Vec<(String, String)> {
+    let lower = infobox_html.to_ascii_lowercase();
+    let mut rows = Vec::new();
+    let mut pos = 0usize;
+
+    while rows.len() < max_rows {
+        let Some(rel_tr) = lower[pos..].find("<tr") else {
+            break;
+        };
+        let tr_start = pos + rel_tr;
+        let Some(rel_end_tr) = lower[tr_start..].find("</tr>") else {
+            break;
+        };
+        let tr_end = tr_start + rel_end_tr;
+        let row_orig = &infobox_html[tr_start..tr_end];
+        let row_lower = &lower[tr_start..tr_end];
+
+        if let (Some(th_s), Some(th_e), Some(td_s), Some(td_e)) = (
+            row_lower.find("<th"),
+            row_lower.find("</th>"),
+            row_lower.find("<td"),
+            row_lower.find("</td>"),
+        ) {
+            if th_s < th_e && td_s < td_e {
+                let th_gt = row_lower[th_s..th_e].find('>').map(|i| th_s + i + 1);
+                let td_gt = row_lower[td_s..td_e].find('>').map(|i| td_s + i + 1);
+
+                if let (Some(k_start), Some(v_start)) = (th_gt, td_gt) {
+                    let key = clean_html_text(&row_orig[k_start..th_e]);
+                    let val = clean_cell_with_separators(&row_orig[v_start..td_e]);
+
+                    if !key.is_empty() && !val.is_empty() && key.len() <= 42 {
+                        let short_val = truncate_str_safe(&val, 260).to_string();
+                        rows.push((key, short_val));
+                    }
+                }
+            }
+        }
+
+        pos = tr_end + 5;
+    }
+
+    rows
+}
+
+fn clean_cell_with_separators(cell_html: &str) -> String {
+    let mut spaced = String::with_capacity(cell_html.len() + 32);
+    let bytes = cell_html.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(rel_gt) = cell_html[i..].find('>') {
+                let tag_inner = cell_html[i + 1..i + rel_gt].trim().to_ascii_lowercase();
+                if tag_inner.starts_with("br")
+                    || tag_inner.starts_with("/li")
+                    || tag_inner.starts_with("/p")
+                    || tag_inner.starts_with("/div")
+                {
+                    spaced.push_str(" ; ");
+                } else {
+                    spaced.push(' ');
+                }
+                i += rel_gt + 1;
+                continue;
+            }
+        }
+        let ch = cell_html[i..].chars().next().unwrap_or(' ');
+        spaced.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let cleaned = clean_html_text(&spaced);
+    cleaned
+        .split(';')
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+// --- Stage 3: Live Top-Webpage Reader for Current Non-Wikipedia Details ---
+
+async fn fetch_top_organic_page_excerpt(
+    http: &reqwest::Client,
+    web_hits: &[WebHit],
+) -> Option<(String, String)> {
+    let skip_hosts = [
+        "wikipedia.org",
+        "youtube.com",
+        "youtu.be",
+        "instagram.com",
+        "facebook.com",
+        "twitter.com",
+        "x.com",
+        "tiktok.com",
+        "reddit.com",
+    ];
+
+    let candidate_url = web_hits
+        .iter()
+        .map(|h| h.url.trim())
+        .find(|u| {
+            (u.starts_with("https://") || u.starts_with("http://"))
+                && !skip_hosts.iter().any(|h| u.contains(h))
+        })?;
+
+    let resp = http
+        .get(candidate_url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Accept", "text/html,application/xhtml+xml")
+        .timeout(Duration::from_millis(3500))
+        .send()
+        .await
+        .ok()?;
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let raw_html = resp.text().await.ok()?;
+    let s1 = remove_tag_blocks(&raw_html, "script");
+    let s2 = remove_tag_blocks(&s1, "style");
+    let s3 = remove_tag_blocks(&s2, "nav");
+    let s4 = remove_tag_blocks(&s3, "footer");
+    let s5 = remove_tag_blocks(&s4, "header");
+    let plain = clean_html_text(&s5);
+
+    if plain.len() < 120 {
+        return None;
+    }
+
+    let excerpt: String = plain.chars().take(900).collect();
+    Some((candidate_url.to_string(), excerpt))
 }
 
 // ---------------- 2. LATEST NEWS ----------------
@@ -1174,7 +2089,13 @@ async fn fetch_news_items(
         )
     };
 
-    let Ok(resp) = http.get(&feed_url).timeout(Duration::from_secs(7)).send().await else {
+    let Ok(resp) = http
+        .get(&feed_url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .timeout(Duration::from_millis(4500))
+        .send()
+        .await
+    else {
         return Vec::new();
     };
     let Ok(xml) = resp.text().await else {
@@ -1208,26 +2129,30 @@ async fn fetch_news_items(
 
 async fn run_latest_news(http: &reqwest::Client, topic: &str) -> String {
     let trimmed = topic.trim();
-    let headlines = fetch_news_items(http, trimmed, 6).await;
+    let headlines = fetch_news_items(http, trimmed, 7).await;
     if headlines.is_empty() {
         return "Could not reach live news feed (computer may be offline).".to_string();
     }
 
-    let mut combined = String::new();
+    let mut headline_text_only = String::new();
     let mut out = String::new();
     for (title, pub_date, source) in &headlines {
-        combined.push_str(title);
-        combined.push(' ');
-        combined.push_str(pub_date);
-        combined.push(' ');
-        out.push_str(&format!("- {title} ({source}, {pub_date})\n"));
+        headline_text_only.push_str(title);
+        headline_text_only.push(' ');
+        out.push_str(&format!(
+            "- {title} ({source} — article published: {pub_date})\n"
+        ));
     }
 
-    let notes = extract_and_annotate_dates(&combined);
+    let notes = extract_and_annotate_dates(&headline_text_only);
     if notes.is_empty() {
-        out
+        format!("Latest Headlines:\n{out}")
     } else {
-        format!("Timeline check:\n{}\nHeadlines:\n{}", notes.join("\n"), out)
+        format!(
+            "Timeline check:\n{}\nLatest Headlines:\n{}",
+            notes.join("\n"),
+            out
+        )
     }
 }
 
@@ -1262,10 +2187,7 @@ async fn run_read_webpage(http: &reqwest::Client, url: &str) -> String {
 
     let Ok(resp) = http
         .get(trimmed)
-        .header(
-            "User-Agent",
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
-        )
+        .header("User-Agent", BROWSER_USER_AGENT)
         .timeout(Duration::from_secs(8))
         .send()
         .await
@@ -1290,9 +2212,10 @@ async fn run_read_webpage(http: &reqwest::Client, url: &str) -> String {
     .to_string()
 }
 
+/// Uses `.to_ascii_lowercase()` so byte offsets always match `html` 1-to-1 even with non-ASCII Unicode.
 fn remove_tag_blocks(html: &str, tag: &str) -> String {
     let mut out = String::with_capacity(html.len());
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     let open_pat = format!("<{tag}");
     let close_pat = format!("</{tag}>");
     let mut pos = 0;
@@ -1574,7 +2497,11 @@ async fn run_tasks(app: &AppHandle, action: &str, task_text: &str, category: &st
     };
 
     let trimmed = task_text.trim();
-    let cat = if category.trim().is_empty() { "general" } else { category.trim() };
+    let cat = if category.trim().is_empty() {
+        "general"
+    } else {
+        category.trim()
+    };
 
     match action {
         "add" => {
@@ -1600,7 +2527,8 @@ async fn run_tasks(app: &AppHandle, action: &str, task_text: &str, category: &st
             let mut matched = 0usize;
             for item in &mut items {
                 if !item.completed
-                    && (item.id.to_string() == needle || item.task.to_lowercase().contains(&needle))
+                    && (item.id.to_string() == needle
+                        || item.task.to_lowercase().contains(&needle))
                 {
                     item.completed = true;
                     matched += 1;
@@ -1788,6 +2716,15 @@ fn describe_wmo_code(code: i64) -> &'static str {
     }
 }
 
+// ---------------- URL, HTML & UTF-8 STRING UTILITIES ----------------
+
+fn truncate_str_safe(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
 fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for b in input.bytes() {
@@ -1800,7 +2737,40 @@ fn url_encode(input: &str) -> String {
     out
 }
 
-fn clean_html_text(input: &str) -> String {
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(d1), Some(d2)) = (h1, h2) {
+                out.push(((d1 << 4) | d2) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn unescape_xml_url(raw: &str) -> String {
+    raw.trim()
+        .replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&quot;", "\"")
+}
+
+fn strip_raw_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut inside_tag = false;
     for ch in input.chars() {
@@ -1814,18 +2784,37 @@ fn clean_html_text(input: &str) -> String {
             _ => {}
         }
     }
-    let decoded = out
+    out
+}
+
+/// Two-pass HTML cleaner: strips raw `<...>` tags, decodes HTML/XML entities (including
+/// entity-encoded tags inside RSS `<description>` fields), strips any newly unescaped tags,
+/// and collapses whitespace.
+fn clean_html_text(input: &str) -> String {
+    let pass1 = strip_raw_tags(input);
+    let decoded = pass1
         .replace("&quot;", "\"")
         .replace("&amp;", "&")
         .replace("&#x27;", "'")
         .replace("&#39;", "'")
         .replace("&#039;", "'")
         .replace("&apos;", "'")
+        .replace("&#160;", " ")
+        .replace("&nbsp;", " ")
+        .replace("&ndash;", "-")
+        .replace("&#8211;", "-")
+        .replace("&mdash;", "—")
+        .replace("&#8212;", "—")
         .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ");
+        .replace("&gt;", ">");
 
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+    let pass2 = if decoded.contains('<') && decoded.contains('>') {
+        strip_raw_tags(&decoded)
+    } else {
+        decoded
+    };
+
+    pass2.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // --- Recursive-descent math evaluator ---
