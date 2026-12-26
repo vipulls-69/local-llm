@@ -885,17 +885,58 @@ async fn send_chat_stream(
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
     let tool_defs = tools::tool_definitions(allow_online_tools);
 
-    let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len() + 6);
+let mut api_messages: Vec<serde_json::Value> = Vec::with_capacity(messages.len() + 8);
     api_messages.push(serde_json::json!({
         "role": "system",
-        "content": ASSISTANT_SYSTEM_PROMPT
+        "content": tools::build_system_prompt(allow_online_tools)
     }));
-    for m in messages {
+    for m in &messages {
         api_messages.push(serde_json::json!({
             "role": m.role,
             "content": m.content
         }));
     }
+
+    if allow_online_tools {
+        if let Some(last_user) = messages.iter().rev().find(|m| m.role == "user") {
+            if let Some(auto_query) = tools::detect_proactive_web_query(&last_user.content) {
+                let step_id = "auto_web_prefetch".to_string();
+                let args_val = serde_json::json!({ "query": auto_query });
+
+                let _ = app.emit(
+                    "chat-tool-activity",
+                    ToolActivityPayload {
+                        request_id: request_id.clone(),
+                        step_id: step_id.clone(),
+                        label: tools::friendly_tool_label("web_search", &args_val, false),
+                        status: "running".into(),
+                    },
+                );
+
+                let live_facts = tools::run_web_search(&state.http, &auto_query).await;
+
+                let _ = app.emit(
+                    "chat-tool-activity",
+                    ToolActivityPayload {
+                        request_id: request_id.clone(),
+                        step_id,
+                        label: tools::friendly_tool_label("web_search", &args_val, true),
+                        status: "done".into(),
+                    },
+                );
+
+                api_messages.push(serde_json::json!({
+                    "role": "system",
+                    "content": format!(
+                        "Verified live web & Wikipedia results retrieved just now for the user's question (prioritize exact dates, names, and numbers from here over built-in memory):\n{}",
+                        live_facts
+                    )
+                }));
+            }
+        }
+    }
+
+  
 
     for round in 0..=MAX_TOOL_ROUNDS {
         if state.chat_cancel.load(Ordering::SeqCst) {
