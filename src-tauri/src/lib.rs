@@ -237,7 +237,7 @@ pub struct ProcessSlot {
 
 pub struct AppState {
     pub process: Arc<StdMutex<ProcessSlot>>,
-    pub session_memory: Arc<StdMutex<SessionMemory>>,
+    pub session_memories: Arc<StdMutex<HashMap<String, SessionMemory>>>,
     pub start_lock: Arc<AsyncMutex<()>>,
     pub is_downloading: Arc<AtomicBool>,
     pub download_cancel: Arc<AtomicBool>,
@@ -934,9 +934,58 @@ async fn stop_chat_stream(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn clear_chat_memory(state: State<'_, AppState>) -> Result<(), String> {
-    if let Ok(mut mem) = state.session_memory.lock() {
-        mem.clear();
+async fn list_chat_threads(app: AppHandle) -> Result<Vec<threads::ChatThreadSummary>, String> {
+    threads::list_threads(&app).await
+}
+
+#[tauri::command]
+async fn load_chat_thread(
+    app: AppHandle,
+    thread_id: String,
+) -> Result<threads::StoredChatThread, String> {
+    threads::load_thread(&app, &thread_id).await
+}
+
+#[tauri::command]
+async fn save_chat_thread(
+    app: AppHandle,
+    thread: threads::StoredChatThread,
+) -> Result<threads::ChatThreadSummary, String> {
+    threads::save_thread(&app, thread).await
+}
+
+#[tauri::command]
+async fn rename_chat_thread(
+    app: AppHandle,
+    thread_id: String,
+    title: String,
+) -> Result<threads::ChatThreadSummary, String> {
+    threads::rename_thread(&app, &thread_id, &title).await
+}
+
+#[tauri::command]
+async fn delete_chat_thread(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<(), String> {
+    if let Ok(mut map) = state.session_memories.lock() {
+        map.remove(&thread_id);
+    }
+    threads::delete_thread(&app, &thread_id).await
+}
+
+#[tauri::command]
+async fn clear_chat_memory(
+    state: State<'_, AppState>,
+    thread_id: Option<String>,
+) -> Result<(), String> {
+    if let Ok(mut map) = state.session_memories.lock() {
+        if let Some(id) = thread_id {
+            map.remove(&id);
+        } else {
+            map.clear();
+        }
     }
     Ok(())
 }
@@ -946,6 +995,7 @@ async fn send_chat_stream(
     app: AppHandle,
     state: State<'_, AppState>,
     request_id: String,
+    thread_id: String,
     messages: Vec<ChatMessage>,
     allow_online_tools: bool,
 ) -> Result<(), String> {
@@ -955,10 +1005,9 @@ async fn send_chat_stream(
         return Err("Message cannot be empty.".into());
     }
 
-    // Reset session memory automatically if this is the very first turn of a new conversation
     if clean_history.len() == 1 {
-        if let Ok(mut mem) = state.session_memory.lock() {
-            mem.clear();
+        if let Ok(mut map) = state.session_memories.lock() {
+            map.remove(&thread_id);
         }
     }
 
@@ -971,21 +1020,21 @@ async fn send_chat_stream(
         process: state.process.clone(),
     };
 
-    // 1. Infer active conversation topic across prior turns and snapshot existing research
+    // Infer active topic for THIS specific conversation thread
     let (active_topic, existing_research) = {
-        let mut mem = state
-            .session_memory
+        let mut map = state
+            .session_memories
             .lock()
             .map_err(|_| "Session memory lock error")?;
+        let mem = map.entry(thread_id.clone()).or_default();
         let inferred = tools::infer_active_topic(&clean_history, mem.active_topic.as_deref());
         if inferred.is_some() {
-            mem.active_topic = inferred.clone();
+            mem.active_topic = inferred;
         }
         let snapshot: Vec<ResearchBlock> = mem.research_blocks.iter().cloned().collect();
         (mem.active_topic.clone(), snapshot)
     };
 
-    // 2. Run contextual proactive web lookup if needed (resolving pronouns against `active_topic`)
     let has_prior_turns = clean_history.len() > 1;
     if allow_online_tools {
         if let Some(last_user) = clean_history.iter().rev().find(|m| m.role == "user") {
@@ -1023,19 +1072,25 @@ async fn send_chat_stream(
                 let topic_for_block = active_topic
                     .clone()
                     .unwrap_or_else(|| resolved_query.clone());
-                if let Ok(mut mem) = state.session_memory.lock() {
-                    mem.record_research(topic_for_block, resolved_query, live_summary);
+                if let Ok(mut map) = state.session_memories.lock() {
+                    map.entry(thread_id.clone()).or_default().record_research(
+                        topic_for_block,
+                        resolved_query,
+                        live_summary,
+                    );
                 }
             }
         }
     }
 
-    // 3. Build messages[0] (system) with updated research blocks, while keeping messages[1..]
-    // 100% pure, unmodified user/assistant dialogue turns for seamless multi-turn continuity!
     let updated_research: Vec<ResearchBlock> = state
-        .session_memory
+        .session_memories
         .lock()
-        .map(|m| m.research_blocks.iter().cloned().collect())
+        .ok()
+        .and_then(|map| {
+            map.get(&thread_id)
+                .map(|m| m.research_blocks.iter().cloned().collect())
+        })
         .unwrap_or_default();
 
     let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
@@ -1228,7 +1283,6 @@ async fn send_chat_stream(
             let mut parsed_args: serde_json::Value = serde_json::from_str(&cleaned_args_str)
                 .unwrap_or_else(|_| serde_json::json!({}));
 
-            // Rewrite pronoun-only model tool queries so UI badge and lookup both include the topic
             if matches!(accum.name.as_str(), "web_search" | "search_reference") {
                 if let Some(q) = parsed_args["query"].as_str() {
                     parsed_args["query"] = serde_json::Value::String(
@@ -1294,7 +1348,6 @@ async fn send_chat_stream(
             )
             .await;
 
-            // Cache model-initiated web/news lookups so follow-up turns remember them too
             if matches!(fn_name.as_str(), "web_search" | "search_reference" | "get_latest_news") {
                 let q = args_val["query"]
                     .as_str()
@@ -1303,8 +1356,10 @@ async fn send_chat_stream(
                     .to_string();
                 let topic_for_block = active_topic.clone().unwrap_or_else(|| q.clone());
                 if !q.is_empty() {
-                    if let Ok(mut mem) = state.session_memory.lock() {
-                        mem.record_research(topic_for_block, q, tool_output.clone());
+                    if let Ok(mut map) = state.session_memories.lock() {
+                        map.entry(thread_id.clone())
+                            .or_default()
+                            .record_research(topic_for_block, q, tool_output.clone());
                     }
                 }
             }
@@ -1357,7 +1412,7 @@ pub fn kill_sidecar_sync(app: &AppHandle) {
 pub fn build_app() -> tauri::App {
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .user_agent("PersonalAssistantDesktop/0.3.0")
+        .user_agent("PersonalAssistantDesktop/0.4.0")
         .build()
         .expect("Failed to construct HTTP client");
 
@@ -1369,7 +1424,7 @@ pub fn build_app() -> tauri::App {
         recent_logs: VecDeque::with_capacity(30),
         last_error: None,
     }));
-    let session_memory = Arc::new(StdMutex::new(SessionMemory::default()));
+    let session_memories = Arc::new(StdMutex::new(HashMap::new()));
     let active_streams = Arc::new(AtomicUsize::new(0));
     let shutting_down = Arc::new(AtomicBool::new(false));
 
@@ -1379,7 +1434,7 @@ pub fn build_app() -> tauri::App {
 
     let app_state = AppState {
         process,
-        session_memory,
+        session_memories,
         start_lock: Arc::new(AsyncMutex::new(())),
         is_downloading: Arc::new(AtomicBool::new(false)),
         download_cancel: Arc::new(AtomicBool::new(false)),
@@ -1447,7 +1502,12 @@ pub fn build_app() -> tauri::App {
             ensure_sidecar_running,
             send_chat_stream,
             stop_chat_stream,
-            clear_chat_memory
+            clear_chat_memory,
+            list_chat_threads,
+            load_chat_thread,
+            save_chat_thread,
+            rename_chat_thread,
+            delete_chat_thread
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
